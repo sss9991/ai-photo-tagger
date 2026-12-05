@@ -3,12 +3,38 @@
 配置文件是 `ai_tag/config.json`，从 `config.example.json` 复制而来。
 **任何情况下都不要把 `config.json` 提交进仓库**（已在 `.gitignore` 中）。
 
+## 放在哪里
+
+按优先级查找，**命中第一个就停止**：
+
+| 优先级 | 路径 | 适用场景 |
+|---|---|---|
+| 1 | `$AITAG_CONFIG` 指向的文件 | 脚本 / 多环境切换 |
+| 2 | `<包目录>/config.json` | 仓库内开发（`ai_tag/` 里） |
+| 3 | `<包目录上一级>/config.json` | **Skill 安装形态**：与 `SKILL.md` 同级 |
+| 4 | `./ai_tag/config.json` | 在当前目录内临时使用 |
+| 5 | `~/.ai_photo_tagger/config.json` | Skill 安装后的用户级默认位置 |
+
+不确定读了哪个文件时：
+
+```bash
+python3 -m ai_tag.cli models --verbose
+```
+
+会打印实际生效的路径、该文件 `models` 段的模型名，以及全部候选位置的命中情况。
+
+> **常见坑**：把 `config.json` 放在 skill 根目录（和 `SKILL.md` 并列）时，
+> v1.0.2 及更早版本读不到，会静默回退到内置 `example` 模型，
+> 表现为「明明配了却说未知模型」。v1.0.3 起已加入第 3 条查找路径。
+> 升级前的临时解法：把文件移到 `ai_tag/` 子目录，或
+> `export AITAG_CONFIG=/path/to/config.json`。
+
 ## 优先级
 
 配置有三个来源，**从低到高**：
 
 1. 代码内置默认值
-2. `ai_tag/config.json`
+2. 上面找到的那个 `config.json`
 3. 环境变量
 
 后面的覆盖前面的。字段级覆盖，不是整块替换——比如你只设了 `AITAG_API_KEY`，其它字段仍从 `config.json` 读。

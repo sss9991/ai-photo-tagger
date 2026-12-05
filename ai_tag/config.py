@@ -80,14 +80,18 @@ def _config_candidates() -> List[Path]:
 
     1. 环境变量 AITAG_CONFIG 显式指定（最高优先级，便于脚本/多环境切换）
     2. 包目录下的 config.json（传统的「复制 example 再填」用法）
-    3. 当前工作目录下的 ai_tag/config.json
-    4. 用户主目录 ~/.ai_photo_tagger/config.json（Skill 安装场景的默认位置）
+    3. 包目录的上一级 config.json（Skill 安装形态：config.json 与 SKILL.md 同级）
+    4. 当前工作目录下的 ai_tag/config.json
+    5. 用户主目录 ~/.ai_photo_tagger/config.json（Skill 安装场景的默认位置）
     """
     out: List[Path] = []
     env = os.environ.get("AITAG_CONFIG", "").strip()
     if env:
         out.append(Path(env).expanduser())
     out.append(_HERE / "config.json")
+    # Skill 安装后常见的手误位置：把 config.json 放在 skill 根（SKILL.md 旁边），
+    # 而不是 ai_tag/ 里面。不加这条会静默回退到内置示例模型。
+    out.append(_HERE.parent / "config.json")
     try:
         out.append(Path.cwd() / "ai_tag" / "config.json")
     except OSError:

@@ -233,6 +233,16 @@ class _ProgressReporter:
 
 def cmd_models(args):
     cfg = C.load()
+    if getattr(args, "verbose", False):
+        path = C.config_path()
+        print(f"配置文件：{path if path else '（未找到，使用内置示例）'}")
+        if path is not None:
+            print(f"    「models」段的模型：{', '.join(cfg.models)}")
+        print("已检查的位置（按优先级）：")
+        for cand in C._config_candidates():
+            mark = "← 使用中" if path is not None and cand == path else ""
+            print(f"    {cand} {'[存在]' if cand.is_file() else '[无]'} {mark}")
+        print()
     for m in M.list_models(cfg):
         key = "✓" if m["has_key"] else "✗"
         print(f"{m['id']:<22} {m['display']:<20} vision={m['vision']} key={key}")
@@ -386,6 +396,8 @@ def build_parser():
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     m = sub.add_parser("models", help="列出已配置模型")
+    m.add_argument("-v", "--verbose", action="store_true",
+                   help="显示实际读取的配置文件路径与全部候选位置")
     m.set_defaults(func=cmd_models)
 
     n = sub.add_parser("nas-test", help="测试 NAS 连通与读写")

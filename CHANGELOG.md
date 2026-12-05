@@ -2,6 +2,26 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.0.3] - 2026-12-05
+
+修复「明明配了 config.json，却报未知模型」。
+
+### 修复
+
+- 配置查找新增 `<包目录上一级>/config.json`。Skill 安装后用户很自然地把
+  `config.json` 放在 `SKILL.md` 旁边，而此前只查 `ai_tag/config.json`，
+  文件被静默忽略、回退到内置 `example` 模型，报错信息又不提原因。
+- `ai_tag models --verbose` 新增 `-v` 参数：打印实际生效的配置文件路径、
+  该文件 `models` 段包含的模型名，以及全部候选位置的命中情况。
+  排查「配置有没有生效」不再靠猜。
+- CLI `--help` 补充使用示例，模型名改为 `<模型名>` 占位，避免误导。
+
+### 测试
+
+- 新增 `test_skill_root_config_found`（skill 根位置的配置能被读到）与
+  `test_pkg_dir_config_beats_skill_root`（`ai_tag/` 内优先级更高）。
+- 测试总数 49 → 51。
+
 ## [1.0.2] - 2026-12-05
 
 修复 WorkBuddy 开放市场「目录层级超限」拒收。

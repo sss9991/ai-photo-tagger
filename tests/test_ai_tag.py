@@ -769,6 +769,45 @@ class ConfigPathTest(unittest.TestCase):
                 with self.assertRaises(C.ConfigError):
                     C.load()
 
+    def test_skill_root_config_found(self):
+        """Skill 安装形态：config.json 与 SKILL.md 同级（包目录的上级）也要能读到。
+
+        这是用户最容易手误的位置。早期版本只查 ai_tag/config.json，
+        放在 skill 根会被静默忽略、回退到内置 example 模型。
+        """
+        with tempfile.TemporaryDirectory() as d:
+            fake_home = Path(d) / "home"
+            fake_home.mkdir()
+            pkg_parent = Path(d) / "skillroot"
+            (pkg_parent / "ai_tag").mkdir(parents=True)
+            cfg = pkg_parent / "config.json"
+            cfg.write_text(json.dumps({"models": {"rootmodel": {
+                "endpoint": "https://x/v1", "model": "x", "vision": True}}}),
+                encoding="utf-8")
+            with mock.patch.dict(os.environ, {"AITAG_CONFIG": ""}), \
+                    mock.patch.object(C, "_HERE", pkg_parent / "ai_tag"), \
+                    mock.patch.object(Path, "home", return_value=fake_home):
+                C.reset()
+                self.assertEqual(C.config_path(), cfg)
+                self.assertIn("rootmodel", C.load().models)
+
+    def test_pkg_dir_config_beats_skill_root(self):
+        """ai_tag/config.json 优先级高于 skill 根 config.json。"""
+        with tempfile.TemporaryDirectory() as d:
+            fake_home = Path(d) / "home"
+            fake_home.mkdir()
+            pkg = Path(d) / "skillroot" / "ai_tag"
+            pkg.mkdir(parents=True)
+            inner = pkg / "config.json"
+            inner.write_text(json.dumps({"models": {}}), encoding="utf-8")
+            (pkg.parent / "config.json").write_text(
+                json.dumps({"models": {}}), encoding="utf-8")
+            with mock.patch.dict(os.environ, {"AITAG_CONFIG": ""}), \
+                    mock.patch.object(C, "_HERE", pkg), \
+                    mock.patch.object(Path, "home", return_value=fake_home):
+                C.reset()
+                self.assertEqual(C.config_path(), inner)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

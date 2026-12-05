@@ -69,6 +69,8 @@ def _ensure_config(home: Path) -> None:
         return              # 用户显式指定了，不插手
     if (home / "ai_tag" / "config.json").is_file():
         return              # 仓库/包自带配置，不用管
+    if (SKILL_DIR / "config.json").is_file():
+        return              # 用户把配置放在 skill 根（SKILL.md 旁边），也算已配置
     target_dir = Path.home() / ".ai_photo_tagger"
     target = target_dir / "config.json"
     if target.is_file():

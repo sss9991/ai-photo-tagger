@@ -67,7 +67,7 @@ keyword\0  compression_flag(1)  compression_method(1)  language_tag\0  translate
 
 | 字段 | 内容 | 示例 |
 |---|---|---|
-| `ai:model` | 模型 id | `deepseek-v4.1-flash` |
+| `ai:model` | 模型 id | `my-vision-model` |
 | `ai:modelDisplay` | 模型展示名 | `DeepSeek V4.1 Flash` |
 | `ai:taggedAt` | ISO 8601 时间 | `2026-12-05T15:00:03+08:00` |
 

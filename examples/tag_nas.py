@@ -44,7 +44,7 @@ def main() -> int:
         return 2
 
     remote_dir = sys.argv[1]
-    model = sys.argv[2] if len(sys.argv) > 2 else "deepseek-v4.1-flash"
+    model = sys.argv[2] if len(sys.argv) > 2 else "my-vision-model"
 
     access = open_access()
     try:

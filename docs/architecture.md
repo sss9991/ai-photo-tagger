@@ -43,7 +43,7 @@
 ```
 AITAG_API_KEY_DEEPSEEK_V4_1_FLASH
       ↓ 模型名转大写、非字母数字转下划线
-deepseek-v4.1-flash
+my-vision-model
 ```
 
 `Config` 对象是只读快照，`load()` 带缓存，`reset()` 清缓存（测试用）。

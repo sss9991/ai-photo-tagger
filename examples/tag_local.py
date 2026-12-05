@@ -24,7 +24,7 @@ def main() -> int:
         return 2
 
     root = Path(sys.argv[1]).expanduser()
-    model = sys.argv[2] if len(sys.argv) > 2 else "deepseek-v4.1-flash"
+    model = sys.argv[2] if len(sys.argv) > 2 else "my-vision-model"
 
     if not root.is_dir():
         print(f"目录不存在：{root}")

@@ -46,28 +46,36 @@ class ConfigTest(unittest.TestCase):
 
     def test_default_models_registered(self):
         cfg = C.Config()
-        self.assertIn("deepseek-v4.1-flash", cfg.models)
-        self.assertIn("hy4flash", cfg.models)
-        self.assertTrue(cfg.models["deepseek-v4.1-flash"]["vision"])
+        self.assertIn("example", cfg.models)
+        self.assertTrue(cfg.models["example"]["vision"])
 
     def test_api_key_from_env(self):
         os.environ["AITAG_API_KEY"] = "global-key-123"
         try:
             cfg = C.Config()
-            self.assertEqual(cfg.models["deepseek-v4.1-flash"]["api_key"], "global-key-123")
+            self.assertEqual(cfg.models["example"]["api_key"], "global-key-123")
         finally:
             del os.environ["AITAG_API_KEY"]
 
     def test_model_specific_key_wins(self):
+        """模型专属 key（AITAG_API_KEY_<ID>）优先于全局 key（AITAG_API_KEY）。"""
         os.environ["AITAG_API_KEY"] = "global"
-        os.environ["AITAG_API_KEY_DEEPSEEK_V4_1_FLASH"] = "specific"
+        os.environ["AITAG_API_KEY_EXAMPLE"] = "specific"
         try:
             cfg = C.Config()
-            self.assertEqual(cfg.models["deepseek-v4.1-flash"]["api_key"], "specific")
-            self.assertEqual(cfg.models["hy4flash"]["api_key"], "global")
+            self.assertEqual(cfg.models["example"]["api_key"], "specific")
         finally:
             del os.environ["AITAG_API_KEY"]
-            del os.environ["AITAG_API_KEY_DEEPSEEK_V4_1_FLASH"]
+            del os.environ["AITAG_API_KEY_EXAMPLE"]
+
+    def test_global_key_used_when_no_specific(self):
+        """只有全局 key 时，所有模型都用它。"""
+        os.environ["AITAG_API_KEY"] = "global-only"
+        try:
+            cfg = C.Config()
+            self.assertEqual(cfg.models["example"]["api_key"], "global-only")
+        finally:
+            del os.environ["AITAG_API_KEY"]
 
     def test_unknown_model_raises(self):
         cfg = C.Config()
@@ -102,10 +110,10 @@ class ModelParseTest(unittest.TestCase):
 class ClientTest(unittest.TestCase):
     def _make_client(self, vision=True):
         return M.OpenAIChatClient({
-            "id": "deepseek-v4.1-flash",
+            "id": "example",
             "display": "DeepSeek V4.1 Flash",
             "endpoint": "https://example.com/v1",
-            "model": "deepseek-v4.1-flash",
+            "model": "example",
             "api_key": "test-key",
             "vision": vision,
         })
@@ -135,7 +143,7 @@ class ClientTest(unittest.TestCase):
                 result = client.tag_images([img])
         self.assertEqual(result.tags, ["晨雾", "梯田"])
         self.assertEqual(result.description, "山谷晨雾")
-        self.assertEqual(result.model_id, "deepseek-v4.1-flash")
+        self.assertEqual(result.model_id, "example")
         self.assertNotEqual(result.tagged_at, "")
 
     def test_non_vision_model_rejects_images(self):
@@ -161,7 +169,7 @@ class TaskTest(unittest.TestCase):
 
     def test_create_task_empty_images(self):
         with self.assertRaises(T.TaskError):
-            T.create_task("deepseek-v4.1-flash", [])
+            T.create_task("example", [])
 
     def test_run_task_state_machine_and_summary(self):
         cfg = self._cfg()
@@ -173,7 +181,7 @@ class TaskTest(unittest.TestCase):
             img2 = Path(d) / "b.jpg"
             img2.write_bytes(b"b")
 
-            task = T.create_task("deepseek-v4.1-flash",
+            task = T.create_task("example",
                                  [T.ImageRef(local=str(img1)),
                                   T.ImageRef(local=str(img2))])
             self.assertEqual(task.status, "pending")
@@ -204,7 +212,7 @@ class TaskTest(unittest.TestCase):
             self.assertEqual(progress[-1]["succeeded"], 2)
             self.assertEqual(progress[-1]["failed"], 0)
             # 元信息：模型型号 + 打标签日期
-            self.assertEqual(task.results[0]["model_id"], "deepseek-v4.1-flash")
+            self.assertEqual(task.results[0]["model_id"], "example")
             self.assertIn("tagged_at", task.results[0])
             # 结果汇总落盘
             self.assertTrue(Path(task.summary_path).exists())
@@ -217,7 +225,7 @@ class TaskTest(unittest.TestCase):
             cfg.output_dir = d
             img = Path(d) / "a.jpg"
             img.write_bytes(b"a")
-            task = T.create_task("deepseek-v4.1-flash",
+            task = T.create_task("example",
                                  [T.ImageRef(local=str(img))])
 
             def fake_client(model_id, _cfg):
@@ -240,7 +248,7 @@ class TaskTest(unittest.TestCase):
             cfg.output_dir = d
             img = Path(d) / "a.jpg"
             img.write_bytes(b"a")
-            task = T.create_task("deepseek-v4.1-flash",
+            task = T.create_task("example",
                                  [T.ImageRef(local=str(img))])
 
             borrowed = mock.MagicMock()
@@ -265,7 +273,7 @@ class TaskTest(unittest.TestCase):
         cfg = self._cfg()
         with tempfile.TemporaryDirectory() as d:
             cfg.output_dir = d
-            task = T.create_task("deepseek-v4.1-flash",
+            task = T.create_task("example",
                                  [T.ImageRef(remote="photos/a.jpg")])
             own = mock.MagicMock()
             own.download.return_value = Path(d) / "a.jpg"
@@ -310,7 +318,7 @@ class StorageTest(unittest.TestCase):
         })
 
     def test_unc_requires_share(self):
-        nas = {"host": "10.0.0.4", "user": "u", "password": "p", "share": ""}
+        nas = {"host": "192.0.2.10", "user": "u", "password": "p", "share": ""}
         fake, fake_path = self._fake_smb()
         with self._inject(fake, fake_path):
             b = S._Smb2Backend(nas)
@@ -318,15 +326,15 @@ class StorageTest(unittest.TestCase):
                 b._unc("a.jpg")
 
     def test_unc_constructs_path(self):
-        nas = {"host": "10.0.0.4", "user": "u", "password": "p", "share": "photos"}
+        nas = {"host": "192.0.2.10", "user": "u", "password": "p", "share": "photos"}
         fake, fake_path = self._fake_smb()
         with self._inject(fake, fake_path):
             b = S._Smb2Backend(nas)
-            self.assertEqual(b._unc("a/b.jpg"), r"\\10.0.0.4\photos\a\b.jpg")
-            self.assertEqual(b._unc(""), r"\\10.0.0.4\photos")
+            self.assertEqual(b._unc("a/b.jpg"), r"\\192.0.2.10\photos\a\b.jpg")
+            self.assertEqual(b._unc(""), r"\\192.0.2.10\photos")
 
     def test_list_uses_scandir(self):
-        nas = {"host": "10.0.0.4", "user": "u", "password": "p", "share": "photos"}
+        nas = {"host": "192.0.2.10", "user": "u", "password": "p", "share": "photos"}
         e1 = mock.MagicMock()
         e1.name = "a.jpg"
         e1.is_dir.return_value = False
@@ -347,7 +355,7 @@ class StorageTest(unittest.TestCase):
 
     def test_backend_fallback_to_smb1(self):
         """SMB2/3 ping 失败时自动降级到 SMB1。"""
-        nas = {"host": "10.0.0.4", "user": "u", "password": "p", "share": "photos"}
+        nas = {"host": "192.0.2.10", "user": "u", "password": "p", "share": "photos"}
         fake, fake_path = self._fake_smb()
         fake_path.exists.side_effect = S.StorageError("协商失败")  # SMB2/3 失败
         with self._inject(fake, fake_path):
@@ -366,7 +374,7 @@ class StorageTest(unittest.TestCase):
         self.assertNotEqual(t2, "dir/sub/a.jpg")
 
     def test_smb2_upload_writes_temp_then_replace(self):
-        nas = {"host": "10.0.0.4", "user": "u", "password": "p", "share": "photos"}
+        nas = {"host": "192.0.2.10", "user": "u", "password": "p", "share": "photos"}
         fake, fake_path = self._fake_smb()
         with self._inject(fake, fake_path):
             b = S._Smb2Backend(nas)
@@ -377,7 +385,7 @@ class StorageTest(unittest.TestCase):
         # open_file 打开的是临时文件，不是目标本身
         open_unc = fake.open_file.call_args[0][0]
         self.assertTrue(open_unc.endswith(".tmp"))
-        self.assertNotEqual(open_unc, r"\\10.0.0.4\photos\dir\a.txt")
+        self.assertNotEqual(open_unc, r"\\192.0.2.10\photos\dir\a.txt")
         # 用 replace 原子覆盖到目标
         self.assertTrue(fake.replace.called)
         src, dst = fake.replace.call_args[0]
@@ -385,7 +393,7 @@ class StorageTest(unittest.TestCase):
         self.assertTrue(dst.endswith(r"\dir\a.txt"))
 
     def test_smb1_upload_writes_temp_then_rename(self):
-        nas = {"host": "10.0.0.4", "user": "u", "password": "p", "share": "photos"}
+        nas = {"host": "192.0.2.10", "user": "u", "password": "p", "share": "photos"}
         b = S._Smb1Backend(nas)
         conn = mock.MagicMock()
         with tempfile.TemporaryDirectory() as d:
@@ -409,7 +417,7 @@ class WritebackTest(unittest.TestCase):
     def tearDown(self):
         C.reset()
 
-    def _result(self, tags, desc="", model_id="deepseek-v4.1-flash",
+    def _result(self, tags, desc="", model_id="example",
                 model_display="DeepSeek V4.1 Flash",
                 tagged_at="2026-12-04T13:00:00+08:00"):
         return M.TagResult(image_path="", tags=tags, description=desc,
@@ -436,7 +444,7 @@ class WritebackTest(unittest.TestCase):
             self.assertIn("ai/梯田", kws)
             self.assertEqual(desc, "山谷晨雾")
             meta = WB.read_ai_meta(tree)
-            self.assertEqual(meta["model"], "deepseek-v4.1-flash")
+            self.assertEqual(meta["model"], "example")
             self.assertEqual(meta["modelDisplay"], "DeepSeek V4.1 Flash")
             self.assertEqual(meta["taggedAt"], "2026-12-04T13:00:00+08:00")
 
@@ -640,7 +648,7 @@ class ProgressTest(unittest.TestCase):
                 p = Path(d) / n
                 p.write_bytes(b"x")
                 imgs.append(T.ImageRef(local=str(p)))
-            task = T.create_task("deepseek-v4.1-flash", imgs)
+            task = T.create_task("example", imgs)
 
             events = []
 
@@ -747,7 +755,7 @@ class ConfigPathTest(unittest.TestCase):
                 # 仓库根目录下没有 ai_tag/config.json（被 .gitignore 排除）
                 self.assertIsNone(C.config_path())
                 # 没有配置文件也应能加载出内置默认模型
-                self.assertIn("deepseek-v4.1-flash", C.load().models)
+                self.assertIn("example", C.load().models)
         finally:
             import shutil
             shutil.rmtree(fake_home, ignore_errors=True)

@@ -33,22 +33,14 @@ _HERE = Path(__file__).resolve().parent
 #   max_images_per_request  单次请求最多塞几张图（多模态）
 #   extra     透传给请求体的附加字段（如 temperature）
 DEFAULT_MODELS: Dict[str, Dict[str, Any]] = {
-    "deepseek-v4.1-flash": {
-        "id": "deepseek-v4.1-flash",
-        "display": "DeepSeek V4.1 Flash",
-        "endpoint": "",                 # 例如 https://api.deepseek.com/v1
-        "model": "deepseek-v4.1-flash",
-        "api_key": "",
-        "vision": True,
-        "max_images_per_request": 1,
-        "extra": {"temperature": 0.2},
-    },
-    "hy4flash": {
-        "id": "hy4flash",
-        "display": "hy4flash",
-        "endpoint": "",
-        "model": "hy4flash",
-        "api_key": "",
+    # 内置一个占位模型，方便首次运行 `models` 时看到结构；
+    # 实际使用时请删掉它、换成你自己的网关配置。
+    "example": {
+        "id": "example",
+        "display": "示例模型（请替换）",
+        "endpoint": "",                 # 例如 https://api.openai.com/v1
+        "model": "your-vision-model",
+        "api_key": "",                  # 建议留空，用 AITAG_API_KEY 环境变量
         "vision": True,
         "max_images_per_request": 1,
         "extra": {"temperature": 0.2},

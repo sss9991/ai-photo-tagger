@@ -45,7 +45,7 @@ macOS 上如果编译报错，先 `brew install python@3.11` 用 brew 的 Python
 ### 报 401
 
 - key 没读到：`python3 -m ai_tag.cli models` 看 `key=✗` 还是 `key=✓`
-- 环境变量名拼错：`deepseek-v4.1-flash` 对应 `AITAG_API_KEY_DEEPSEEK_V4_1_FLASH`（点号也变成下划线）
+- 环境变量名拼错：`my-model.v2` 对应 `AITAG_API_KEY_MY_MODEL_V2`（点号、连字符都变成下划线）
 - 网关要求额外的鉴权头：需继承 `OpenAIChatClient` 覆盖 `_headers()`
 
 ### 模型返回的不是 JSON

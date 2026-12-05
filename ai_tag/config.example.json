@@ -1,16 +1,8 @@
 {
   "models": {
-    "deepseek-v4.1-flash": {
-      "endpoint": "",
-      "model": "deepseek-v4.1-flash",
-      "api_key": "",
-      "vision": true,
-      "max_images_per_request": 1,
-      "extra": { "temperature": 0.2 }
-    },
-    "hy4flash": {
-      "endpoint": "",
-      "model": "hy4flash",
+    "my-vision-model": {
+      "endpoint": "https://your-gateway.example.com/v1",
+      "model": "your-vision-model",
       "api_key": "",
       "vision": true,
       "max_images_per_request": 1,

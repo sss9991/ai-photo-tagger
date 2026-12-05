@@ -10,16 +10,16 @@ cli.py —— ai_tag 命令行入口。
     python3 -m ai_tag.cli nas-test --remote-dir "photos"
 
     # 对本地目录批量打标签（只处理这一层）
-    python3 -m ai_tag.cli tag --model deepseek-v4.1-flash --dir ~/Pictures
+    python3 -m ai_tag.cli tag --model my-vision-model --dir ~/Pictures
 
     # 递归扫描本地目录及其所有子目录
-    python3 -m ai_tag.cli tag --model deepseek-v4.1-flash --dir ~/Pictures --recursive
+    python3 -m ai_tag.cli tag --model my-vision-model --dir ~/Pictures --recursive
 
     # 对 NAS 远程目录批量打标签（只处理这一层）
-    python3 -m ai_tag.cli tag --model hy4flash --remote photos/2026
+    python3 -m ai_tag.cli tag --model my-vision-model --remote photos/2026
 
     # 递归扫描 NAS 远程目录及其所有子目录
-    python3 -m ai_tag.cli tag --model hy4flash --remote photos/2026 --recursive
+    python3 -m ai_tag.cli tag --model my-vision-model --remote photos/2026 --recursive
 """
 
 from __future__ import annotations

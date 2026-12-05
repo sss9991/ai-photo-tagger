@@ -10,7 +10,7 @@ tasks.py —— 批量图片打标签任务：创建、执行状态机、进度�
 
 用法示例：
     from ai_tag import tasks
-    t = tasks.create_task(images=[...], model_id="deepseek-v4.1-flash")
+    t = tasks.create_task(images=[...], model_id="my-vision-model")
     tasks.run_task(t, progress_cb=print)   # 同步执行；也可放线程
 """
 

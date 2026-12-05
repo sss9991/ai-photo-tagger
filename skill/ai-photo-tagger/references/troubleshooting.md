@@ -64,7 +64,7 @@ cp -r /path/to/ai-photo-tagger/ai_tag "$SKILL_DIR/vendor/"
 
    | 模型 id | 环境变量 |
    |---|---|
-   | `deepseek-v4.1-flash` | `AITAG_API_KEY_DEEPSEEK_V4_1_FLASH` |
+   | `my-model.v2` | `AITAG_API_KEY_MY_MODEL_V2` |
    | `my-model` | `AITAG_API_KEY_MY_MODEL` |
 
 3. key 过期或额度用尽 → 找网关方确认

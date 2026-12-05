@@ -91,7 +91,7 @@
 `<模型名>` 的转换规则：**转大写，非字母数字替换成下划线**。
 
 ```
-deepseek-v4.1-flash  →  AITAG_API_KEY_DEEPSEEK_V4_1_FLASH
+my-model.v2  →  AITAG_API_KEY_MY_MODEL_V2
 my-model             →  AITAG_API_KEY_MY_MODEL
 ```
 

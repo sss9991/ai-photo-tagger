@@ -65,8 +65,8 @@ macOS 上如果编译报错，先 `brew install python@3.11` 用 brew 的 Python
 先确认网络通：
 
 ```bash
-ping -c 3 192.168.1.10
-nc -vz 192.168.1.10 445
+ping -c 3 192.0.2.10
+nc -vz 192.0.2.10 445
 ```
 
 两个都通但程序连不上，几乎可以确定是 **SMB 协议版本**问题。程序已经做了自动降级，如果降级后仍失败，看报错里 SMB1 那部分的原因。
@@ -89,10 +89,10 @@ python3 -m ai_tag.cli nas-test --remote-dir "" --share Home1
 
 ```bash
 # macOS
-smbutil view -N //账号@192.168.1.10
+smbutil view -N //账号@192.0.2.10
 
 # Linux
-smbclient -L //192.168.1.10 -U 账号
+smbclient -L //192.0.2.10 -U 账号
 ```
 
 ### 递归很慢

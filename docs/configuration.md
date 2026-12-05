@@ -55,7 +55,7 @@ python3 -m ai_tag.cli models --verbose
   },
   "nas": {
     "protocol": "samba",
-    "host": "192.168.1.10",
+    "host": "192.0.2.10",
     "user": "your-account",
     "password": "",
     "share": "photo",

@@ -6,7 +6,7 @@ NAS 上的图片会：下载到临时目录 → 打标 → 回写 XMP → 原子
 上传是「先写临时文件再原子替换」，中途断网不会损坏原图。
 
 运行前在 ai_tag/config.json 里配好 nas 段，或用环境变量：
-    export AITAG_NAS_HOST=192.168.1.10
+    export AITAG_NAS_HOST=192.0.2.10
     export AITAG_NAS_USER=your-account
     export AITAG_NAS_PASSWORD=your-password
     export AITAG_NAS_SHARE=photo

@@ -98,9 +98,9 @@ cp -r /path/to/ai-photo-tagger/ai_tag "$SKILL_DIR/"
 先做三层确认：
 
 ```bash
-ping -c 3 192.168.1.10          # 网络通吗
-nc -vz 192.168.1.10 445         # SMB 端口开吗
-smbutil view -N //u@192.168.1.10   # 共享列表能拿到吗（macOS）
+ping -c 3 192.0.2.10          # 网络通吗
+nc -vz 192.0.2.10 445         # SMB 端口开吗
+smbutil view -N //u@192.0.2.10   # 共享列表能拿到吗（macOS）
 ```
 
 三层都通但程序连不上 → **SMB 协议版本问题**。程序会自动降级重试，若仍失败看报错里 SMB1 段的原因。

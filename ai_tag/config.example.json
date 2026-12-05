@@ -1,0 +1,32 @@
+{
+  "models": {
+    "deepseek-v4.1-flash": {
+      "endpoint": "",
+      "model": "deepseek-v4.1-flash",
+      "api_key": "",
+      "vision": true,
+      "max_images_per_request": 1,
+      "extra": { "temperature": 0.2 }
+    },
+    "hy4flash": {
+      "endpoint": "",
+      "model": "hy4flash",
+      "api_key": "",
+      "vision": true,
+      "max_images_per_request": 1,
+      "extra": { "temperature": 0.2 }
+    }
+  },
+  "nas": {
+    "protocol": "samba",
+    "host": "",
+    "user": "",
+    "password": "",
+    "share": "",
+    "port": 445,
+    "domain": ""
+  },
+  "batch_size": 8,
+  "concurrency": 2,
+  "output_dir": "output"
+}

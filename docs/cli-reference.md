@@ -1,0 +1,175 @@
+# CLI 参考
+
+两种运行方式等价：
+
+```bash
+python3 -m ai_tag.cli <子命令> [参数]     # 在仓库根目录运行
+python3 ai_tag/cli.py <子命令> [参数]     # 直接运行文件也可以
+```
+
+安装为包之后还可以用 `ai-tag <子命令>`。
+
+## 子命令
+
+| 子命令 | 作用 |
+|---|---|
+| `models` | 列出已配置的模型 |
+| `nas-test` | 测试 NAS 连通与读写 |
+| `tag` | 批量打标签 |
+
+---
+
+## `models`
+
+```bash
+python3 -m ai_tag.cli models
+```
+
+输出：
+
+```
+my-vision-model        My Vision Model      vision=True key=✓
+    endpoint=https://your-gateway.example.com/v1
+```
+
+`key=✓` 表示 key 已配置（不显示内容），`key=✗` 表示缺 key。
+
+---
+
+## `nas-test`
+
+```bash
+python3 -m ai_tag.cli nas-test --remote-dir "photos" --write-test
+```
+
+| 参数 | 说明 |
+|---|---|
+| `--remote-dir` | 要列举的远程目录，相对 share 根；留空表示根目录 |
+| `--share` | 临时覆盖配置里的共享名，便于一次测多个共享 |
+| `--write-test` | 写一个探针文件再读回校验 |
+| `--local-probe` | 探针文件的本地路径，默认 `/tmp/ai_tag_probe.txt` |
+
+先跑这个，确认凭据和协议栈没问题，再动真照片。
+
+---
+
+## `tag`
+
+```bash
+python3 -m ai_tag.cli tag --model M --dir ~/Pictures --recursive
+```
+
+### 必填
+
+| 参数 | 说明 |
+|---|---|
+| `--model` | 使用哪个模型，取值是配置里 `models` 的 key |
+
+### 图片来源（`--dir` 与 `--remote` 至少给一个，可同时给）
+
+| 参数 | 说明 |
+|---|---|
+| `--dir` | 本地目录 |
+| `--remote` | NAS 远程目录，相对 share 根；`--remote ""` 表示共享根目录 |
+
+### 行为开关
+
+| 参数 | 说明 |
+|---|---|
+| `-r`, `--recursive` | 递归扫描所有子目录。不加时只处理指定目录这一层 |
+| `--dry-run` | 只列出将要处理的文件，不调模型、不写 XMP |
+| `--no-writeback` | 只打标签生成汇总 JSON，不回写照片 |
+| `--overwrite-desc` | 用 AI 描述覆盖已有描述（默认只在描述为空时写） |
+
+### 支持的图片格式
+
+`.jpg` `.jpeg` `.png` `.arw` `.nef` `.cr2` `.cr3` `.heic` `.webp` `.tif` `.tiff` `.dng`
+（扩展名大小写不敏感）
+
+### 递归时自动跳过的内容
+
+**目录**（各种 NAS / 系统的缩略图、回收站、快照）：
+
+```
+@eaDir              #recycle          #snapshot        .snapshot
+.@__thumb           $RECYCLE.BIN      System Volume Information
+.thumbnails  .thumbs  .thumb          .Trashes  .Spotlight-V100
+.fseventsd  .DocumentRevisions-V100   __pycache__
+```
+
+以及所有以 `.` 开头的隐藏目录。
+
+**文件**：所有以 `.` 开头的（含 macOS 的 `._xxx.jpg` 元数据伴生文件——它不是真图片，扫进去必然失败）。
+
+### 退出码
+
+| 码 | 含义 |
+|---|---|
+| `0` | 全部成功 |
+| `1` | 有图片失败，或 NAS 操作中途出错 |
+| `2` | 参数 / 配置错误，或没找到图片 |
+| `130` | 被 `Ctrl+C` 中断 |
+
+适合脚本判断：
+
+```bash
+python3 -m ai_tag.cli tag --model M --dir ~/Pictures -r || echo "有失败，看日志"
+```
+
+### 进度输出
+
+终端里在同一行刷新：
+
+```
+  ██████████░░░░░░░░░░░░  45.0%  已完成 9/20  成功 8  失败 1  剩余 11  已用 0:42  预计剩余 0:51  ← 正在处理：DSC01120.jpg
+```
+
+| 字段 | 含义 |
+|---|---|
+| 进度条 + 百分比 | 按 "已完成/总数" 计算 |
+| 已完成 | 已处理完的张数（含失败） |
+| 成功 | 拿到标签的张数 |
+| 失败 | 出错的张数 |
+| 剩余 | 还没处理的张数 |
+| 已用 / 预计剩余 | 按当前速度推算 |
+
+重定向到文件时自动改成每完成一张打一行，不会有 `\r` 残留在日志里：
+
+```bash
+python3 -m ai_tag.cli tag --model M --dir ~/Pictures -r > tag.log 2>&1
+```
+
+### 中断是安全的
+
+`Ctrl+C` 时：已经写完 XMP 的照片保留结果，正在处理的那张和未处理的不受影响。因为写 XMP 是逐份回读校验 + 失败回滚的，不存在写一半的中间态。
+
+### 结果汇总
+
+每次运行都会在 `output_dir` 落一个 `task_<id>_summary.json`：
+
+```json
+{
+  "task_id": "875340c042ae",
+  "model_id": "my-vision-model",
+  "created_at": "2026-12-05T15:00:00+08:00",
+  "finished_at": "2026-12-05T15:00:09+08:00",
+  "total": 3,
+  "succeeded": 3,
+  "failed": 0,
+  "results": [
+    {
+      "image_path": "/Users/me/Pictures/DSC01120.jpg",
+      "tags": ["婚礼", "户外"],
+      "description": "草坪上的户外婚礼场景，逆光。",
+      "model_id": "my-vision-model",
+      "model_display": "My Vision Model",
+      "tagged_at": "2026-12-05T15:00:03+08:00",
+      "writeback": "ok",
+      "writeback_targets": ["JPEG 内嵌 XMP"]
+    }
+  ],
+  "failures": []
+}
+```
+
+> 汇总里的 `tags` 是不带 `ai/` 前缀的原始标签；写进 XMP 时才会加前缀。

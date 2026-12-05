@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""
+writeback.py —— 把 AI 打标签结果回写到图片 XMP。
+
+职责：
+    1. 读图片现有 XMP（sidecar 优先，JPEG/PNG 读文件内嵌）；
+    2. 合并标签：人工标签原样保留，AI 标签加 ai/ 前缀并整体替换（幂等，
+       重复打标签不会累积旧 AI 标签）；
+    3. 描述：默认只在原描述为空时写入（不覆盖人工描述），可开关；
+    4. 元信息：把模型型号、展示名、打标签日期写进自定义 ai 命名空间
+       （ai:model / ai:modelDisplay / ai:taggedAt），满足"标签数据含模型型号
+       和打标签日期"的溯源要求；
+    5. 写盘：JPEG 内嵌 APP1、PNG 内嵌 iTXt、RAW 写同名 .xmp sidecar，
+       逐份回读校验、失败回滚（全部复用 xmp_tag.py 的成熟实现）；
+    6. 远程图：先写已下载的本地副本，再上传回 NAS 原路径。
+
+依赖：同目录 xmp_tag.py（阶段一 XMP 写层，vendor 自 tools/xmp_tag.py）。
+"""
+
+from __future__ import annotations
+
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, List, Optional
+
+try:
+    from . import xmp_tag as X
+except ImportError:
+    _here = Path(__file__).resolve().parent
+    if str(_here) not in sys.path:
+        sys.path.insert(0, str(_here))
+    import xmp_tag as X  # type: ignore
+
+if TYPE_CHECKING:
+    from .models import TagResult
+    from .tasks import ImageRef
+
+# AI 溯源信息的自定义 XMP 命名空间（与标签的 ai/ 前缀呼应）。
+NS_AI = "http://ns.local/ai-tag/1.0/"
+
+# 确保序列化时用 ai 前缀而不是 ns0/ns1。
+X.ET.register_namespace("ai", NS_AI)
+
+
+@dataclass
+class WritebackResult:
+    """单张图片回写结果的说明。"""
+    image: str                  # 原始标识（本地路径或远程相对路径）
+    targets: List[str] = field(default_factory=list)   # 实际写入位置说明
+    uploaded: bool = False      # 是否已上传回 NAS
+    remote: str = ""            # 上传回 NAS 的相对路径（本地图为空）
+
+
+def _set_ai_meta(desc: Any, model_id: str, model_display: str, tagged_at: str) -> None:
+    """在 rdf:Description 节点上写 AI 溯源字段。"""
+    desc.set(f"{{{NS_AI}}}model", model_id or "")
+    desc.set(f"{{{NS_AI}}}modelDisplay", model_display or "")
+    desc.set(f"{{{NS_AI}}}taggedAt", tagged_at or "")
+
+
+def read_ai_meta(root: Any) -> dict:
+    """从 XMP 树读回 AI 溯源字段。"""
+    desc = X._find_description(root) if root is not None else None
+    if desc is None:
+        return {}
+    return {
+        "model": desc.get(f"{{{NS_AI}}}model", ""),
+        "modelDisplay": desc.get(f"{{{NS_AI}}}modelDisplay", ""),
+        "taggedAt": desc.get(f"{{{NS_AI}}}taggedAt", ""),
+    }
+
+
+def apply_result(result: "TagResult", img: "ImageRef", *,
+                 access: Optional[Any] = None,
+                 overwrite_desc: bool = False,
+                 prefix: str = X.AI_PREFIX) -> WritebackResult:
+    """
+    把一个 TagResult 回写到图片。
+
+    result：models.TagResult（含 tags / description / model_id / model_display / tagged_at）。
+    img    ：tasks.ImageRef（用于区分本地 / 远程，远程需传 access）。
+    access ：NAS 访问器，仅远程图需要。
+
+    返回 WritebackResult。任何写盘失败都会抛出异常（由调用方决定如何记录）。
+    """
+    local_path = Path(result.image_path)
+    if not local_path.exists():
+        raise FileNotFoundError(f"待回写的图片不存在：{local_path}")
+
+    # 1. 读现有 XMP；没有就新建一份
+    tree, existing, _old_desc = X.read_image_xmp(local_path)
+    tree = tree if tree is not None else X._new_packet()
+
+    # 2. 标签：先删旧 AI 标签，再合并新标签（人工标签保留）
+    base = X.strip_ai(existing, prefix)
+    merged = X.merge_keywords(base, result.tags, prefix)
+    X.set_keywords(tree, merged)
+
+    # 3. 描述：默认只在为空时写
+    if result.description:
+        X.set_description(tree, result.description, only_if_empty=not overwrite_desc)
+
+    # 4. AI 溯源元信息
+    desc_node = X._ensure_desc(tree)
+    _set_ai_meta(desc_node, result.model_id, result.model_display, result.tagged_at)
+
+    # 5. 写盘（JPEG/PNG 内嵌、RAW sidecar），内部逐份回读校验 + 失败回滚
+    targets = X.write_image_xmp(local_path, tree)
+
+    # 6. 额外校验 AI 溯源字段确实写进去了（write_image_xmp 只校验 dc 字段）
+    back, _, _ = X.read_image_xmp(local_path)
+    got = read_ai_meta(back)
+    want = {"model": result.model_id or "", "modelDisplay": result.model_display or "",
+            "taggedAt": result.tagged_at or ""}
+    if got != want:
+        raise RuntimeError(f"AI 溯源字段回读不一致：期望 {want}，实际 {got}")
+
+    # 7. 远程图上传回 NAS
+    wb = WritebackResult(image=img.local or img.remote or str(local_path),
+                         targets=targets)
+    if getattr(img, "remote", None):
+        if access is None:
+            raise RuntimeError("回写远程图需要 NAS 访问层（access）")
+        access.upload(local_path, img.remote)
+        wb.uploaded = True
+        wb.remote = img.remote
+    return wb

@@ -1,0 +1,24 @@
+{
+  "models": {
+    "vision": {
+      "endpoint": "https://your-gateway.example.com/v1",
+      "model": "your-vision-model",
+      "api_key": "",
+      "vision": true,
+      "max_images_per_request": 1,
+      "extra": { "temperature": 0.2 }
+    }
+  },
+  "nas": {
+    "protocol": "samba",
+    "host": "",
+    "user": "",
+    "password": "",
+    "share": "",
+    "port": 445,
+    "domain": ""
+  },
+  "batch_size": 8,
+  "concurrency": 1,
+  "output_dir": "output"
+}

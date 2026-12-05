@@ -1,0 +1,766 @@
+#!/usr/bin/env python3
+"""
+test_ai_tag.py —— ai_tag 模块的单元测试。
+
+不依赖真实 API key / NAS 凭据：模型客户端和 NAS 访问层都用 mock，
+验证的是状态机、标签元信息、配置优先级、JSON 解析等纯逻辑。
+
+运行：python3 -m unittest discover -s tests -v
+  或：python3 tests/test_ai_tag.py
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent          # 仓库根目录（含 ai_tag/ 包）
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "ai_tag"))   # 允许以顶层模块形式导入
+
+try:
+    from ai_tag import config as C        # noqa: E402
+    from ai_tag import models as M        # noqa: E402
+    from ai_tag import storage as S       # noqa: E402
+    from ai_tag import tasks as T         # noqa: E402
+    from ai_tag import writeback as WB    # noqa: E402
+    from ai_tag import xmp_tag as X       # noqa: E402
+except ImportError:
+    import config as C                    # noqa: E402
+    import models as M                    # noqa: E402
+    import storage as S                   # noqa: E402
+    import tasks as T                     # noqa: E402
+    import writeback as WB                # noqa: E402
+    import xmp_tag as X                   # noqa: E402
+
+
+class ConfigTest(unittest.TestCase):
+    def tearDown(self):
+        C.reset()
+
+    def test_default_models_registered(self):
+        cfg = C.Config()
+        self.assertIn("deepseek-v4.1-flash", cfg.models)
+        self.assertIn("hy4flash", cfg.models)
+        self.assertTrue(cfg.models["deepseek-v4.1-flash"]["vision"])
+
+    def test_api_key_from_env(self):
+        os.environ["AITAG_API_KEY"] = "global-key-123"
+        try:
+            cfg = C.Config()
+            self.assertEqual(cfg.models["deepseek-v4.1-flash"]["api_key"], "global-key-123")
+        finally:
+            del os.environ["AITAG_API_KEY"]
+
+    def test_model_specific_key_wins(self):
+        os.environ["AITAG_API_KEY"] = "global"
+        os.environ["AITAG_API_KEY_DEEPSEEK_V4_1_FLASH"] = "specific"
+        try:
+            cfg = C.Config()
+            self.assertEqual(cfg.models["deepseek-v4.1-flash"]["api_key"], "specific")
+            self.assertEqual(cfg.models["hy4flash"]["api_key"], "global")
+        finally:
+            del os.environ["AITAG_API_KEY"]
+            del os.environ["AITAG_API_KEY_DEEPSEEK_V4_1_FLASH"]
+
+    def test_unknown_model_raises(self):
+        cfg = C.Config()
+        with self.assertRaises(C.ConfigError):
+            cfg.model("not-exist")
+
+    def test_require_nas_missing(self):
+        # 隔离真实的 config.json，验证"缺 NAS 信息时报错"的兜底逻辑
+        with mock.patch.object(C, "_load_file_cfg", return_value={}):
+            cfg = C.Config()
+            with self.assertRaises(C.ConfigError):
+                cfg.require_nas()
+
+
+class ModelParseTest(unittest.TestCase):
+    def test_parse_json_fenced(self):
+        parsed = M._parse_json_response(
+            '```json\n{"tags": ["晨雾", "梯田"], "description": "山谷"}\n```')
+        self.assertEqual(parsed["tags"], ["晨雾", "梯田"])
+        self.assertEqual(parsed["description"], "山谷")
+
+    def test_parse_json_with_noise(self):
+        parsed = M._parse_json_response(
+            '好的，结果如下：{"tags":["逆光"],"description":"人像"} 希望有帮助')
+        self.assertEqual(parsed["tags"], ["逆光"])
+
+    def test_parse_json_invalid(self):
+        with self.assertRaises(M.ModelError):
+            M._parse_json_response("没有 JSON")
+
+
+class ClientTest(unittest.TestCase):
+    def _make_client(self, vision=True):
+        return M.OpenAIChatClient({
+            "id": "deepseek-v4.1-flash",
+            "display": "DeepSeek V4.1 Flash",
+            "endpoint": "https://example.com/v1",
+            "model": "deepseek-v4.1-flash",
+            "api_key": "test-key",
+            "vision": vision,
+        })
+
+    def test_build_messages_multimodal(self):
+        with tempfile.TemporaryDirectory() as d:
+            img = Path(d) / "a.jpg"
+            img.write_bytes(b"\xff\xd8fake")
+            msgs = M._build_messages("描述这张图", [img])
+            content = msgs[0]["content"]
+            self.assertEqual(content[0]["type"], "text")
+            self.assertEqual(content[1]["type"], "image_url")
+            self.assertTrue(content[1]["image_url"]["url"].startswith("data:image/"))
+
+    def test_tag_images_returns_metadata(self):
+        client = self._make_client()
+        fake_resp = {
+            "choices": [{"message": {"content":
+                '{"tags":["晨雾","梯田"],"description":"山谷晨雾"}'}}]
+        }
+        with tempfile.TemporaryDirectory() as d:
+            img = Path(d) / "a.jpg"
+            img.write_bytes(b"\xff\xd8fake")
+            with mock.patch("urllib.request.urlopen") as m:
+                m.return_value.__enter__.return_value.read.return_value = \
+                    json.dumps(fake_resp).encode()
+                result = client.tag_images([img])
+        self.assertEqual(result.tags, ["晨雾", "梯田"])
+        self.assertEqual(result.description, "山谷晨雾")
+        self.assertEqual(result.model_id, "deepseek-v4.1-flash")
+        self.assertNotEqual(result.tagged_at, "")
+
+    def test_non_vision_model_rejects_images(self):
+        client = self._make_client(vision=False)
+        with tempfile.TemporaryDirectory() as d:
+            img = Path(d) / "a.jpg"
+            img.write_bytes(b"x")
+            with self.assertRaises(M.ModelError):
+                client.tag_images([img])
+
+
+class TaskTest(unittest.TestCase):
+    def tearDown(self):
+        C.reset()
+
+    def _cfg(self):
+        # 造一个带模型的配置，但通过 mock client_for 避免真实调用
+        return C.Config()
+
+    def test_create_task_validates_model(self):
+        with self.assertRaises(C.ConfigError):
+            T.create_task("nope", [T.ImageRef(local="/tmp/a.jpg")])
+
+    def test_create_task_empty_images(self):
+        with self.assertRaises(T.TaskError):
+            T.create_task("deepseek-v4.1-flash", [])
+
+    def test_run_task_state_machine_and_summary(self):
+        cfg = self._cfg()
+        with tempfile.TemporaryDirectory() as d:
+            # 让 output_dir 落到临时目录
+            cfg.output_dir = d
+            img1 = Path(d) / "a.jpg"
+            img1.write_bytes(b"a")
+            img2 = Path(d) / "b.jpg"
+            img2.write_bytes(b"b")
+
+            task = T.create_task("deepseek-v4.1-flash",
+                                 [T.ImageRef(local=str(img1)),
+                                  T.ImageRef(local=str(img2))])
+            self.assertEqual(task.status, "pending")
+            self.assertEqual(task.total, 2)
+
+            progress = []
+
+            def fake_client(model_id, _cfg):
+                c = mock.MagicMock()
+                def tag(images):
+                    return M.TagResult(
+                        image_path=str(images[0]), tags=["测试"],
+                        description="", model_id=model_id,
+                        model_display="DeepSeek V4.1 Flash",
+                        tagged_at="2026-12-04T00:00:00+08:00")
+                c.tag_images.side_effect = tag
+                return c
+
+            with mock.patch.object(M, "client_for", side_effect=fake_client):
+                T.run_task(task, progress_cb=lambda p: progress.append(p), cfg=cfg)
+
+            self.assertEqual(task.status, "done")
+            self.assertEqual(task.done_count, 2)
+            self.assertEqual(len(task.results), 2)
+            self.assertEqual(len(task.failures), 0)
+            self.assertEqual(len(progress), 4)   # 每张两次：开始 + 完成
+            self.assertEqual(progress[-1]["done"], 2)
+            self.assertEqual(progress[-1]["succeeded"], 2)
+            self.assertEqual(progress[-1]["failed"], 0)
+            # 元信息：模型型号 + 打标签日期
+            self.assertEqual(task.results[0]["model_id"], "deepseek-v4.1-flash")
+            self.assertIn("tagged_at", task.results[0])
+            # 结果汇总落盘
+            self.assertTrue(Path(task.summary_path).exists())
+            summary = json.loads(Path(task.summary_path).read_text(encoding="utf-8"))
+            self.assertEqual(summary["succeeded"], 2)
+
+    def test_run_task_records_failures(self):
+        cfg = self._cfg()
+        with tempfile.TemporaryDirectory() as d:
+            cfg.output_dir = d
+            img = Path(d) / "a.jpg"
+            img.write_bytes(b"a")
+            task = T.create_task("deepseek-v4.1-flash",
+                                 [T.ImageRef(local=str(img))])
+
+            def fake_client(model_id, _cfg):
+                c = mock.MagicMock()
+                c.tag_images.side_effect = M.ModelError("boom")
+                return c
+
+            with mock.patch.object(M, "client_for", side_effect=fake_client):
+                T.run_task(task, cfg=cfg)
+
+            self.assertEqual(task.status, "done")
+            self.assertEqual(len(task.failures), 1)
+            self.assertIn("boom", task.failures[0]["error"])
+
+
+    def test_run_task_borrowed_access_not_closed(self):
+        """调用方传入访问对象时，run_task 不应关闭它（所有权在调用方）。"""
+        cfg = self._cfg()
+        with tempfile.TemporaryDirectory() as d:
+            cfg.output_dir = d
+            img = Path(d) / "a.jpg"
+            img.write_bytes(b"a")
+            task = T.create_task("deepseek-v4.1-flash",
+                                 [T.ImageRef(local=str(img))])
+
+            borrowed = mock.MagicMock()
+
+            def fake_client(model_id, _cfg):
+                c = mock.MagicMock()
+                c.tag_images.side_effect = lambda images: M.TagResult(
+                    image_path=str(images[0]), tags=["t"], description="",
+                    model_id=model_id, model_display="x",
+                    tagged_at="2026-12-05T00:00:00+08:00")
+                return c
+
+            with mock.patch.object(M, "client_for", side_effect=fake_client), \
+                    mock.patch.object(S, "open_access") as op:
+                T.run_task(task, cfg=cfg, writeback=False, access=borrowed)
+
+            borrowed.close.assert_not_called()   # 不该由 run_task 关
+            op.assert_not_called()               # 也不该重复建连
+
+    def test_run_task_opens_and_closes_own_access(self):
+        """没传 access 且有远程图时，run_task 自己开、自己关。"""
+        cfg = self._cfg()
+        with tempfile.TemporaryDirectory() as d:
+            cfg.output_dir = d
+            task = T.create_task("deepseek-v4.1-flash",
+                                 [T.ImageRef(remote="photos/a.jpg")])
+            own = mock.MagicMock()
+            own.download.return_value = Path(d) / "a.jpg"
+            (Path(d) / "a.jpg").write_bytes(b"a")
+
+            def fake_client(model_id, _cfg):
+                c = mock.MagicMock()
+                c.tag_images.side_effect = lambda images: M.TagResult(
+                    image_path=str(images[0]), tags=["t"], description="",
+                    model_id=model_id, model_display="x",
+                    tagged_at="2026-12-05T00:00:00+08:00")
+                return c
+
+            with mock.patch.object(M, "client_for", side_effect=fake_client), \
+                    mock.patch.object(S, "open_access", return_value=own):
+                T.run_task(task, cfg=cfg, writeback=False)
+
+            own.close.assert_called_once()       # 自己开的自己关
+
+
+class StorageTest(unittest.TestCase):
+
+    def test_clean_path(self):
+        self.assertEqual(S._clean(""), "")
+        self.assertEqual(S._clean("."), "")
+        self.assertEqual(S._clean("/a/b.jpg"), "a/b.jpg")
+        self.assertEqual(S._clean("./a/b.jpg"), "a/b.jpg")
+
+    def _fake_smb(self, **kwargs):
+        """构造假的 smbclient / smbclient.path 模块，注入 sys.modules。"""
+        fake = mock.MagicMock()
+        fake_path = mock.MagicMock()
+        fake.path = fake_path
+        fake_path.exists.return_value = kwargs.get("exists", True)
+        fake.scandir.return_value = kwargs.get("scandir", [])
+        return fake, fake_path
+
+    def _inject(self, fake, fake_path):
+        return mock.patch.dict(sys.modules, {
+            "smbclient": fake,
+            "smbclient.path": fake_path,
+        })
+
+    def test_unc_requires_share(self):
+        nas = {"host": "10.0.0.4", "user": "u", "password": "p", "share": ""}
+        fake, fake_path = self._fake_smb()
+        with self._inject(fake, fake_path):
+            b = S._Smb2Backend(nas)
+            with self.assertRaises(S.StorageError):
+                b._unc("a.jpg")
+
+    def test_unc_constructs_path(self):
+        nas = {"host": "10.0.0.4", "user": "u", "password": "p", "share": "photos"}
+        fake, fake_path = self._fake_smb()
+        with self._inject(fake, fake_path):
+            b = S._Smb2Backend(nas)
+            self.assertEqual(b._unc("a/b.jpg"), r"\\10.0.0.4\photos\a\b.jpg")
+            self.assertEqual(b._unc(""), r"\\10.0.0.4\photos")
+
+    def test_list_uses_scandir(self):
+        nas = {"host": "10.0.0.4", "user": "u", "password": "p", "share": "photos"}
+        e1 = mock.MagicMock()
+        e1.name = "a.jpg"
+        e1.is_dir.return_value = False
+        e1.stat.return_value.st_size = 100
+        e2 = mock.MagicMock()
+        e2.name = "sub"
+        e2.is_dir.return_value = True
+        fake, fake_path = self._fake_smb(scandir=[e1, e2])
+        with self._inject(fake, fake_path):
+            b = S._Smb2Backend(nas)
+            files = b.list("")
+        self.assertEqual(len(files), 2)
+        self.assertEqual(files[0].name, "a.jpg")
+        self.assertEqual(files[0].size, 100)
+        self.assertFalse(files[0].is_dir)
+        self.assertEqual(files[1].name, "sub")
+        self.assertTrue(files[1].is_dir)
+
+    def test_backend_fallback_to_smb1(self):
+        """SMB2/3 ping 失败时自动降级到 SMB1。"""
+        nas = {"host": "10.0.0.4", "user": "u", "password": "p", "share": "photos"}
+        fake, fake_path = self._fake_smb()
+        fake_path.exists.side_effect = S.StorageError("协商失败")  # SMB2/3 失败
+        with self._inject(fake, fake_path):
+            acc = S.SambaAccess(nas)
+            # mock pysmb 后端 ping 成功
+            with mock.patch.object(S._Smb1Backend, "ping", return_value=None):
+                b, name = acc._get_backend()
+        self.assertEqual(name, "SMB1")
+        self.assertIsInstance(b, S._Smb1Backend)
+
+    def test_temp_remote_path(self):
+        t = S._temp_remote_path("a.jpg")
+        self.assertTrue(t.startswith(".a.jpg.") and t.endswith(".tmp"))
+        t2 = S._temp_remote_path("dir/sub/a.jpg")
+        self.assertTrue(t2.startswith("dir/sub/.a.jpg.") and t2.endswith(".tmp"))
+        self.assertNotEqual(t2, "dir/sub/a.jpg")
+
+    def test_smb2_upload_writes_temp_then_replace(self):
+        nas = {"host": "10.0.0.4", "user": "u", "password": "p", "share": "photos"}
+        fake, fake_path = self._fake_smb()
+        with self._inject(fake, fake_path):
+            b = S._Smb2Backend(nas)
+            with tempfile.TemporaryDirectory() as d:
+                local = Path(d) / "a.txt"
+                local.write_text("hello", encoding="utf-8")
+                b.upload(local, "dir/a.txt")
+        # open_file 打开的是临时文件，不是目标本身
+        open_unc = fake.open_file.call_args[0][0]
+        self.assertTrue(open_unc.endswith(".tmp"))
+        self.assertNotEqual(open_unc, r"\\10.0.0.4\photos\dir\a.txt")
+        # 用 replace 原子覆盖到目标
+        self.assertTrue(fake.replace.called)
+        src, dst = fake.replace.call_args[0]
+        self.assertTrue(src.endswith(".tmp"))
+        self.assertTrue(dst.endswith(r"\dir\a.txt"))
+
+    def test_smb1_upload_writes_temp_then_rename(self):
+        nas = {"host": "10.0.0.4", "user": "u", "password": "p", "share": "photos"}
+        b = S._Smb1Backend(nas)
+        conn = mock.MagicMock()
+        with tempfile.TemporaryDirectory() as d:
+            local = Path(d) / "a.txt"
+            local.write_text("hello", encoding="utf-8")
+            with mock.patch.object(b, "_connect", return_value=conn):
+                b.upload(local, "dir/a.txt")
+        # storeFile 写到临时文件，rename 从临时文件到目标
+        store_path = conn.storeFile.call_args[0][1]
+        self.assertTrue(store_path.startswith("dir/.a.txt."))
+        self.assertTrue(store_path.endswith(".tmp"))
+        rename_src = conn.rename.call_args[0][1]
+        rename_dst = conn.rename.call_args[0][2]
+        self.assertEqual(rename_src, store_path)
+        self.assertEqual(rename_dst, "dir/a.txt")
+
+
+class WritebackTest(unittest.TestCase):
+    """AI 标签回写 XMP：JPEG 内嵌 / PNG iTXt / RAW sidecar / 幂等替换 / AI 溯源。"""
+
+    def tearDown(self):
+        C.reset()
+
+    def _result(self, tags, desc="", model_id="deepseek-v4.1-flash",
+                model_display="DeepSeek V4.1 Flash",
+                tagged_at="2026-12-04T13:00:00+08:00"):
+        return M.TagResult(image_path="", tags=tags, description=desc,
+                           model_id=model_id, model_display=model_display,
+                           tagged_at=tagged_at)
+
+    def _make_image(self, path: Path, fmt: str):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow 未安装，跳过真实图片回写测试")
+        Image.new("RGB", (8, 8), (120, 80, 40)).save(path, fmt)
+
+    def test_jpeg_embed_and_ai_meta(self):
+        with tempfile.TemporaryDirectory() as d:
+            img = Path(d) / "a.jpg"
+            self._make_image(img, "JPEG")
+            r = self._result(["晨雾", "梯田"], desc="山谷晨雾")
+            r.image_path = str(img)
+            wb = WB.apply_result(r, T.ImageRef(local=str(img)))
+            self.assertIn("JPEG 内嵌 XMP", "、".join(wb.targets))
+            tree, kws, desc = X.read_image_xmp(img)
+            self.assertIn("ai/晨雾", kws)
+            self.assertIn("ai/梯田", kws)
+            self.assertEqual(desc, "山谷晨雾")
+            meta = WB.read_ai_meta(tree)
+            self.assertEqual(meta["model"], "deepseek-v4.1-flash")
+            self.assertEqual(meta["modelDisplay"], "DeepSeek V4.1 Flash")
+            self.assertEqual(meta["taggedAt"], "2026-12-04T13:00:00+08:00")
+
+    def test_png_itxt_embed(self):
+        with tempfile.TemporaryDirectory() as d:
+            img = Path(d) / "a.png"
+            self._make_image(img, "PNG")
+            r = self._result(["晨雾"], desc="雾")
+            r.image_path = str(img)
+            wb = WB.apply_result(r, T.ImageRef(local=str(img)))
+            self.assertIn("PNG 内嵌 XMP", "、".join(wb.targets))
+            _, kws, desc = X.read_image_xmp(img)
+            self.assertIn("ai/晨雾", kws)
+            self.assertEqual(desc, "雾")
+
+    def test_raw_sidecar(self):
+        with tempfile.TemporaryDirectory() as d:
+            img = Path(d) / "a.arw"
+            img.write_bytes(b"fake-raw")
+            r = self._result(["晨雾"])
+            r.image_path = str(img)
+            wb = WB.apply_result(r, T.ImageRef(local=str(img)))
+            self.assertTrue(wb.targets[0].endswith("a.xmp"))
+            self.assertTrue((Path(d) / "a.xmp").exists())
+            _, kws, _ = X.read_image_xmp(img)
+            self.assertIn("ai/晨雾", kws)
+
+    def test_ai_tags_replaced_not_accumulated(self):
+        with tempfile.TemporaryDirectory() as d:
+            img = Path(d) / "a.jpg"
+            self._make_image(img, "JPEG")
+            r1 = self._result(["晨雾"])
+            r1.image_path = str(img)
+            WB.apply_result(r1, T.ImageRef(local=str(img)))
+            r2 = self._result(["梯田", "逆光"])
+            r2.image_path = str(img)
+            WB.apply_result(r2, T.ImageRef(local=str(img)))
+            _, kws, _ = X.read_image_xmp(img)
+            self.assertIn("ai/梯田", kws)
+            self.assertIn("ai/逆光", kws)
+            self.assertNotIn("ai/晨雾", kws)          # 旧 AI 标签被替换
+            self.assertEqual(kws.count("ai/梯田"), 1)  # 不重复累积
+
+    def test_human_tags_preserved(self):
+        with tempfile.TemporaryDirectory() as d:
+            img = Path(d) / "a.jpg"
+            self._make_image(img, "JPEG")
+            # 先写一个不含 ai/ 前缀的人工标签
+            tree = X._new_packet()
+            X.set_keywords(tree, ["人像", "逆光"])
+            X.write_image_xmp(img, tree)
+            r = self._result(["梯田"])
+            r.image_path = str(img)
+            WB.apply_result(r, T.ImageRef(local=str(img)))
+            _, kws, _ = X.read_image_xmp(img)
+            self.assertIn("人像", kws)      # 人工保留
+            self.assertIn("逆光", kws)      # 人工保留
+            self.assertIn("ai/梯田", kws)   # AI 新增
+
+    def test_remote_upload(self):
+        with tempfile.TemporaryDirectory() as d:
+            img = Path(d) / "b.jpg"
+            self._make_image(img, "JPEG")
+            r = self._result(["逆光"])
+            r.image_path = str(img)
+            access = mock.MagicMock()
+            wb = WB.apply_result(r, T.ImageRef(remote="photos/2026/b.jpg"),
+                                 access=access)
+            self.assertTrue(wb.uploaded)
+            self.assertEqual(wb.remote, "photos/2026/b.jpg")
+            access.upload.assert_called_once_with(img, "photos/2026/b.jpg")
+
+
+class CliScanTest(unittest.TestCase):
+    """CLI 的目录扫描：递归与否、跳过系统垃圾目录、进度显示。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        # 根层两张图 + 一张非图片
+        (self.root / "a.jpg").write_bytes(b"a")
+        (self.root / "b.PNG").write_bytes(b"b")
+        (self.root / "note.txt").write_text("x", encoding="utf-8")
+        # 子目录里一张
+        sub = self.root / "2026" / "03"
+        sub.mkdir(parents=True)
+        (sub / "c.jpg").write_bytes(b"c")
+        # 隐藏文件与 AppleDouble 应被忽略
+        (self.root / "._a.jpg").write_bytes(b"meta")
+        # 系统垃圾目录应被跳过
+        ea = self.root / "@eaDir"
+        ea.mkdir()
+        (ea / "thumb.jpg").write_bytes(b"t")
+        hidden = self.root / ".thumbnails"
+        hidden.mkdir()
+        (hidden / "t.jpg").write_bytes(b"t")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _names(self, paths):
+        return sorted(Path(p).name for p in paths)
+
+    def test_local_non_recursive_only_top_level(self):
+        from ai_tag import cli as CLI
+        got = self._names(CLI._iter_local_images(self.root, False))
+        self.assertEqual(got, ["a.jpg", "b.PNG"])
+
+    def test_local_recursive_includes_subdirs(self):
+        from ai_tag import cli as CLI
+        got = self._names(CLI._iter_local_images(self.root, True))
+        # 子目录的 c.jpg 被收进来；@eaDir / .thumbnails 被跳过；._a.jpg 被忽略
+        self.assertEqual(got, ["a.jpg", "b.PNG", "c.jpg"])
+
+    def test_local_missing_dir_raises(self):
+        from ai_tag import cli as CLI
+        with self.assertRaises(FileNotFoundError):
+            list(CLI._iter_local_images(self.root / "nope", False))
+
+    def _fake_access(self):
+        """构造一棵远程目录树：根有 2 图 + 1 目录；子目录 1 图；@eaDir 1 图。"""
+        tree = {
+            "photos": [
+                S.RemoteFile("a.jpg", "photos/a.jpg", 1, False),
+                S.RemoteFile("b.png", "photos/b.png", 1, False),
+                S.RemoteFile("2026", "photos/2026", 0, True),
+                S.RemoteFile("@eaDir", "photos/@eaDir", 0, True),
+            ],
+            "photos/2026": [
+                S.RemoteFile("c.jpg", "photos/2026/c.jpg", 1, False),
+                S.RemoteFile("deep", "photos/2026/deep", 0, True),
+            ],
+            "photos/2026/deep": [
+                S.RemoteFile("d.arw", "photos/2026/deep/d.arw", 1, False),
+            ],
+            "photos/@eaDir": [
+                S.RemoteFile("thumb.jpg", "photos/@eaDir/thumb.jpg", 1, False),
+            ],
+        }
+        access = mock.MagicMock()
+        access.list.side_effect = lambda d: tree.get((d or "").strip("/"), [])
+        return access
+
+    def test_remote_non_recursive_only_top_level(self):
+        from ai_tag import cli as CLI
+        got = [f.name for f in CLI._iter_remote_images(self._fake_access(), "photos", False)]
+        self.assertEqual(sorted(got), ["a.jpg", "b.png"])
+
+    def test_remote_recursive_walks_subdirs_skips_junk(self):
+        from ai_tag import cli as CLI
+        got = [f.path for f in CLI._iter_remote_images(self._fake_access(), "photos", True)]
+        self.assertEqual(sorted(got), [
+            "photos/2026/c.jpg",
+            "photos/2026/deep/d.arw",
+            "photos/a.jpg",
+            "photos/b.png",
+        ])
+        self.assertNotIn("photos/@eaDir/thumb.jpg", got)
+
+    def test_remote_recursive_reports_scan_progress(self):
+        from ai_tag import cli as CLI
+        seen = []
+        list(CLI._iter_remote_images(self._fake_access(), "photos", True,
+                                     on_scan=lambda n, cur: seen.append((n, cur))))
+        self.assertTrue(seen)
+        self.assertEqual(seen[-1], (4, ""))   # 最终回报共 4 张
+
+
+class ProgressTest(unittest.TestCase):
+    """进度快照与终端渲染：数量必须随任务实时更新，字段齐全。"""
+
+    def test_progress_snapshot_fields(self):
+        task = T.Task(id="t1", model_id="m", total=5)
+        task.done_count = 2
+        task.results = [{"a": 1}, {"a": 2}]
+        task.failures = []
+        task.phase = "done"
+        p = task.progress()
+        self.assertEqual(p["done"], 2)
+        self.assertEqual(p["total"], 5)
+        self.assertEqual(p["remaining"], 3)
+        self.assertEqual(p["succeeded"], 2)
+        self.assertEqual(p["failed"], 0)
+        self.assertEqual(p["percent"], 40.0)
+
+    def test_progress_counts_failures(self):
+        task = T.Task(id="t2", model_id="m", total=4)
+        task.done_count = 3
+        task.results = [{"a": 1}]
+        task.failures = [{"error": "x"}, {"error": "y"}]
+        p = task.progress()
+        self.assertEqual((p["succeeded"], p["failed"]), (1, 2))
+        self.assertEqual(p["percent"], 75.0)
+
+    def test_run_task_reports_start_and_done_phases(self):
+        cfg = C.Config()
+        with tempfile.TemporaryDirectory() as d:
+            cfg.output_dir = d
+            imgs = []
+            for n in ("a.jpg", "b.jpg"):
+                p = Path(d) / n
+                p.write_bytes(b"x")
+                imgs.append(T.ImageRef(local=str(p)))
+            task = T.create_task("deepseek-v4.1-flash", imgs)
+
+            events = []
+
+            def fake_client(model_id, _cfg):
+                c = mock.MagicMock()
+                c.tag_images.side_effect = lambda images: M.TagResult(
+                    image_path=str(images[0]), tags=["测试"], description="",
+                    model_id=model_id, model_display="x",
+                    tagged_at="2026-12-05T00:00:00+08:00")
+                return c
+
+            with mock.patch.object(M, "client_for", side_effect=fake_client):
+                T.run_task(task, progress_cb=events.append, cfg=cfg,
+                           writeback=False)
+
+            # 每张两次回调：开始(start) + 完成(done)
+            self.assertEqual([e["phase"] for e in events],
+                             ["start", "done", "start", "done"])
+            self.assertEqual(events[-1]["done"], 2)
+            self.assertEqual(events[-1]["succeeded"], 2)
+            self.assertEqual(events[-1]["failed"], 0)
+            self.assertEqual(events[-1]["percent"], 100.0)
+
+    def test_reporter_renders_counts(self):
+        import io
+        from ai_tag import cli as CLI
+        buf = io.StringIO()          # 非 tty：每完成一张打一行
+        rep = CLI._ProgressReporter(total=4, stream=buf)
+        rep({"done": 2, "total": 4, "remaining": 2, "succeeded": 1,
+             "failed": 1, "percent": 50.0, "phase": "done", "current": "x.jpg"})
+        out = buf.getvalue()
+        self.assertIn("已完成 2/4", out)
+        self.assertIn("成功 1", out)
+        self.assertIn("失败 1", out)
+        self.assertIn("剩余 2", out)
+        self.assertIn("50.0%", out)
+
+    def test_reporter_skips_start_events_when_not_tty(self):
+        import io
+        from ai_tag import cli as CLI
+        buf = io.StringIO()
+        rep = CLI._ProgressReporter(total=2, stream=buf)
+        rep({"done": 0, "total": 2, "phase": "start", "current": "a.jpg",
+             "remaining": 2, "succeeded": 0, "failed": 0, "percent": 0.0})
+        self.assertEqual(buf.getvalue(), "")   # 非 tty 不刷"开始处理"
+
+    def test_fmt_dur(self):
+        from ai_tag import cli as CLI
+        self.assertEqual(CLI._fmt_dur(42), "0:42")
+        self.assertEqual(CLI._fmt_dur(125), "2:05")
+        self.assertEqual(CLI._fmt_dur(3733), "1:02:13")
+
+    def test_clip_by_display_width(self):
+        from ai_tag import cli as CLI
+        self.assertEqual(CLI._clip("abc", 10), "abc")
+        clipped = CLI._clip("0123456789abcdef", 8)
+        self.assertLessEqual(CLI._disp_width(clipped), 8)
+        self.assertTrue(clipped.endswith("…"))
+
+
+class ConfigPathTest(unittest.TestCase):
+    """配置文件的查找顺序：AITAG_CONFIG > 包目录 > cwd > 用户主目录。"""
+
+    def tearDown(self):
+        C.reset()
+
+    def test_env_var_wins(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "custom.json"
+            p.write_text(json.dumps({"models": {"envmodel": {
+                "endpoint": "https://x/v1", "model": "x", "vision": True}}}),
+                encoding="utf-8")
+            with mock.patch.dict(os.environ, {"AITAG_CONFIG": str(p)}):
+                C.reset()
+                self.assertEqual(C.config_path(), p)
+                self.assertIn("envmodel", C.load().models)
+
+    def test_home_dir_fallback(self):
+        """包目录没有 config.json 时，回落到 ~/.ai_photo_tagger/config.json。"""
+        fake_home = Path(tempfile.mkdtemp())
+        try:
+            cfg_dir = fake_home / ".ai_photo_tagger"
+            cfg_dir.mkdir()
+            (cfg_dir / "config.json").write_text(json.dumps({
+                "models": {"homemodel": {"endpoint": "https://x/v1",
+                                         "model": "x", "vision": True}}}),
+                encoding="utf-8")
+            with mock.patch.dict(os.environ, {"AITAG_CONFIG": ""}), \
+                    mock.patch.object(Path, "home", return_value=fake_home):
+                C.reset()
+                got = C.config_path()
+                self.assertEqual(got, cfg_dir / "config.json")
+                self.assertIn("homemodel", C.load().models)
+        finally:
+            import shutil
+            shutil.rmtree(fake_home, ignore_errors=True)
+
+    def test_no_config_returns_none(self):
+        fake_home = Path(tempfile.mkdtemp())
+        try:
+            with mock.patch.dict(os.environ, {"AITAG_CONFIG": ""}), \
+                    mock.patch.object(Path, "home", return_value=fake_home):
+                C.reset()
+                # 仓库根目录下没有 ai_tag/config.json（被 .gitignore 排除）
+                self.assertIsNone(C.config_path())
+                # 没有配置文件也应能加载出内置默认模型
+                self.assertIn("deepseek-v4.1-flash", C.load().models)
+        finally:
+            import shutil
+            shutil.rmtree(fake_home, ignore_errors=True)
+
+    def test_bad_json_raises(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "bad.json"
+            p.write_text("{ not valid json", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"AITAG_CONFIG": str(p)}):
+                C.reset()
+                with self.assertRaises(C.ConfigError):
+                    C.load()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

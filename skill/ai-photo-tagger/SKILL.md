@@ -1,0 +1,242 @@
+---
+name: ai-photo-tagger
+description: 用视觉大模型批量给照片打标签，并把标签写回照片的 XMP 元数据（Lightroom / Adobe Bridge / digiKam 可读）。当用户要求「给照片打标签」「批量加关键词」「按内容整理照片」「给图片写描述」「给 NAS 上的照片打标」或提到 XMP / dc:subject / 相册自动分类时使用。
+version: "1.0.0"
+---
+
+# AI 照片打标
+
+调用视觉大模型识别照片内容，生成中文关键词和一句话描述，**写回照片文件本身的 XMP 元数据**，而不是存在某个数据库里。
+
+## 何时用
+
+用户表达这类意图时：
+
+- 「帮我给这个文件夹的照片打标签 / 加关键词」
+- 「按内容整理一下这些照片」
+- 「给每张图写个描述」
+- 「NAS 上那个相册能自动分类吗」
+- 「照片的 XMP 关键词能自动填吗」
+
+## 何时不要用
+
+- 用户只想**看**照片内容 → 直接用视觉能力回答，不用打标
+- 用户想重命名/移动/删除文件 → 这是文件管理，不是打标
+- 用户想按标签**搜索**已有照片 → 用 exiftool 或照片库检索
+- 用户只提供了一两张图且只是问「这是什么」→ 不需要写 XMP
+
+## 前置条件
+
+需要两样东西，**缺一不可**，缺了先问用户要，不要自己猜：
+
+1. **模型网关**：任何 OpenAI 兼容 `/chat/completions` 的视觉模型
+   - 需要：`endpoint`（要带 `/v1`）、`model` 名、`api_key`
+2. **要处理的照片位置**：本地目录，或 NAS 的 SMB 信息
+   - NAS 需要：`host`、`user`、`password`、`share`
+
+**绝不要**把密钥、密码硬编码进命令或文件后提交。用环境变量：
+
+```bash
+export AITAG_API_KEY="..."
+export AITAG_NAS_PASSWORD="..."
+```
+
+## 安装
+
+```bash
+# 定位本 skill 的脚本目录（安装后通常在 ~/.claude/skills/ai-photo-tagger/）
+SKILL_DIR=~/.claude/skills/ai-photo-tagger
+
+# 核心依赖（本地照片打标够用）
+pip install requests
+
+# 如果要直连 NAS，再加 SMB 支持
+pip install smbprotocol pysmb
+```
+
+脚本入口 `scripts/ai_tag_cli.py` 是自包含的，会自动定位 `ai_tag` 包：
+
+- 优先用 skill 目录内的 `vendor/ai_tag/`
+- 其次用环境变量 `AI_TAG_HOME` 指向的目录
+- 再次在当前目录及向上查找 `ai_tag/`
+
+## 工作流
+
+### 第一步：确认配置能被读到
+
+```bash
+python3 "$SKILL_DIR/scripts/ai_tag_cli.py" models
+```
+
+看输出里的 `key=✓` 还是 `key=✗`。如果是 `✗`，说明缺 key，先让用户提供。
+
+如果没有任何模型输出，说明没配置。让用户提供网关信息后，写进配置文件：
+
+```bash
+mkdir -p ~/.ai_photo_tagger
+cat > ~/.ai_photo_tagger/config.json <<'EOF'
+{
+  "models": {
+    "vision": {
+      "endpoint": "https://网关地址/v1",
+      "model": "模型名",
+      "vision": true
+    }
+  }
+}
+EOF
+```
+
+脚本会按这个顺序找配置：`$AITAG_CONFIG` → `./ai_tag/config.json` → `~/.ai_photo_tagger/config.json`。
+
+### 第二步：干跑，确认要处理哪些文件
+
+**必须做这一步。** 直接真跑可能对几千张照片产生大量 API 费用。
+
+```bash
+python3 "$SKILL_DIR/scripts/ai_tag_cli.py" tag \
+  --model vision \
+  --dir ~/Pictures/wedding \
+  --recursive \
+  --dry-run
+```
+
+输出会列出所有将被处理的文件。**把张数和文件列表摘要给用户看，让他确认后再继续。**
+
+如果张数特别大（比如 > 500），主动提醒费用并建议先小范围试：
+
+```bash
+# 建议先挑一个子目录试
+--dir ~/Pictures/wedding/selected
+```
+
+### 第三步：正式打标
+
+```bash
+python3 "$SKILL_DIR/scripts/ai_tag_cli.py" tag \
+  --model vision \
+  --dir ~/Pictures/wedding \
+  --recursive
+```
+
+执行时输出实时进度：
+
+```
+  ██████████░░░░░░░░░░░░  45.0%  已完成 9/20  成功 8  失败 1  剩余 11  已用 0:42  预计剩余 0:51
+```
+
+命令可能跑很久（每张几秒到几十秒）。**用后台运行**，不要阻塞在那里：
+
+```bash
+python3 "$SKILL_DIR/scripts/ai_tag_cli.py" tag --model vision --dir ... -r > /tmp/tag.log 2>&1 &
+```
+
+然后周期性读日志给用户报进度。不要频繁刷屏报进度，等到完成或用户问起时再汇总。
+
+### 第四步：汇报结果
+
+从汇总 JSON 里读结果：
+
+```bash
+cat output/task_*_summary.json | python3 -c "
+import json,sys
+d = json.load(sys.stdin)
+print(f\"共 {d['total']} 张，成功 {d['succeeded']}，失败 {d['failed']}\")
+for r in d['results'][:5]:
+    print(' ', r['image_path'].split('/')[-1], '→', ', '.join(r['tags']))
+"
+```
+
+汇报时要说清三件事：
+
+1. **处理了多少张**，成功多少、失败多少
+2. **标签写到了哪里**（JPEG 内嵌 / PNG 内嵌 / RAW sidecar）
+3. **失败的是哪些、为什么**（如果有失败）
+
+## NAS 照片
+
+先测连通，再打标：
+
+```bash
+# 1. 测连通与读写权限
+python3 "$SKILL_DIR/scripts/ai_tag_cli.py" nas-test --remote-dir "" --share photo
+
+# 2. 干跑看范围
+python3 "$SKILL_DIR/scripts/ai_tag_cli.py" tag --model vision \
+  --remote photos/2026 --recursive --dry-run
+
+# 3. 正式跑
+python3 "$SKILL_DIR/scripts/ai_tag_cli.py" tag --model vision \
+  --remote photos/2026 --recursive
+```
+
+**NAS 上打标会自动上传覆盖原图。** 虽然上传是原子的（先写临时文件再替换），但这是不可逆操作——先确认用户知道这一点，并且有备份。
+
+## 常用参数
+
+| 参数 | 作用 |
+|---|---|
+| `--dir PATH` | 本地目录 |
+| `--remote PATH` | NAS 目录，相对共享根；`""` 表示根 |
+| `-r`, `--recursive` | 递归所有子目录 |
+| `--dry-run` | 只列文件，不调模型、不写盘 |
+| `--no-writeback` | 只打标不写 XMP（只出汇总 JSON） |
+| `--overwrite-desc` | 用 AI 描述覆盖已有描述（默认只在为空时写） |
+| `--model NAME` | 用哪个已配置的模型 |
+
+## 打标结果长什么样
+
+写进照片 XMP 的内容：
+
+| 字段 | 内容 |
+|---|---|
+| `dc:subject` | `ai/婚礼`、`ai/逆光`…（带 `ai/` 前缀，与人工标签隔离） |
+| `dc:description` | 一句话描述 |
+| `ai:model` / `ai:modelDisplay` / `ai:taggedAt` | 模型与时间溯源 |
+
+**`ai/` 前缀的意义**：重复打标不会累积，也不会删掉用户手工打的关键词。
+
+## 各格式的写入位置
+
+这是用户最容易困惑的地方，主动说明：
+
+| 格式 | 位置 | 会不会出现 `.xmp` 文件 |
+|---|---|---|
+| JPEG | 内嵌 APP1 | 一般没有；原本就有 sidecar 时两处同步 |
+| PNG | 内嵌 iTXt | **不会，这是正常的**（Adobe 对 PNG 只读内嵌） |
+| RAW（ARW/NEF/CR2…） | 同名 `.xmp` sidecar | 会，原文件不动 |
+| HEIC/TIFF/WebP | 同名 `.xmp` sidecar | 会 |
+
+用户问「为什么 PNG 没有 .xmp」时，直接告诉他这是 Adobe 的读取规则决定的，不是故障。
+
+## 验证结果
+
+最可靠的方式是 exiftool，不看程序自己的说法：
+
+```bash
+exiftool -XMP-dc:Subject -XMP-ai:model photo.jpg
+```
+
+## 出错怎么办
+
+| 现象 | 处理 |
+|---|---|
+| `ConfigError: 未知模型` | `--model` 的名字与配置里的 key 不一致，先跑 `models` 看有哪些 |
+| `未配置 api_key` | 设 `AITAG_API_KEY` 环境变量 |
+| 404 / Invalid URL | `endpoint` 少了 `/v1` |
+| 401 | key 不对，或网关需要额外鉴权头 |
+| `No route to host` (NAS) | 先 `ping` 和 `nc -vz host 445` 确认端口通；程序会自动降级 SMB1 重试 |
+| 模型返回非 JSON | 看报错附带的原始返回；可换低温度模型 |
+| 大部分失败 | 大概率是钥匙/网关问题，先跑单张验证 |
+
+详细的排查见 skill 目录下的 `references/troubleshooting.md`。
+
+## 费用提醒
+
+打标是**逐张调模型**，每张都是一次完整的图片请求。用户如果没有概念，主动给出量级：
+
+- 100 张：几分钟，费用通常几毛到几块（取决于模型单价）
+- 1000 张：半小时到几小时，费用按单价线性增长
+- 10000 张：建议分批，先抽 50 张验证标签质量再全量
+
+**不要自作主张对用户没提过的目录跑全量。**

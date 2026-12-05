@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+
+# 敏感信息：API key、NAS 账号密码，绝不入库
+config.json
+*.local.json
+.env
+.env.*
+
+# 运行时产物
+output/
+.tmp/
+*.log
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

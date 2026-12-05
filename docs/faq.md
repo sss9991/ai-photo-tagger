@@ -1,0 +1,191 @@
+# 常见问题
+
+## 装依赖报错
+
+### `No module named 'ai_tag'`
+
+在**仓库根目录**运行（即包含 `ai_tag/` 目录的那一层）：
+
+```bash
+cd ai-photo-tagger
+python3 -m ai_tag.cli models
+```
+
+或者直接跑文件，路径无所谓：
+
+```bash
+python3 /任意路径/ai_tag/cli.py models
+```
+
+如果改了目录名仍然报错，说明 `cli.py` 里的兜底导入生效了，应该能用——若还不行，把完整报错贴出来。
+
+### `pip install smbprotocol` 失败
+
+只在需要连 NAS 时装。本地目录打标不需要它：
+
+```bash
+pip install requests        # 本地够用
+```
+
+macOS 上如果编译报错，先 `brew install python@3.11` 用 brew 的 Python 而不是系统自带的。
+
+## 模型相关
+
+### 报 404 或 `Invalid URL`
+
+`endpoint` 要**带 `/v1`**：
+
+```
+✓ https://api.openai.com/v1
+✗ https://api.openai.com
+```
+
+程序会自己拼 `/chat/completions`。
+
+### 报 401
+
+- key 没读到：`python3 -m ai_tag.cli models` 看 `key=✗` 还是 `key=✓`
+- 环境变量名拼错：`deepseek-v4.1-flash` 对应 `AITAG_API_KEY_DEEPSEEK_V4_1_FLASH`（点号也变成下划线）
+- 网关要求额外的鉴权头：需继承 `OpenAIChatClient` 覆盖 `_headers()`
+
+### 模型返回的不是 JSON
+
+解析层能处理代码块包裹和前后噪声。如果还是失败，报错信息里会附上模型的原始返回，看它到底输出了什么。多数情况是 prompt 被模型的推理过程干扰——换 `temperature` 更低的模型或用 `extra` 里调低温度。
+
+### 标签质量不好
+
+默认 prompt 在 `ai_tag/models.py` 的 `DEFAULT_PROMPT`，可以直接改。也可以调用时传自定义 prompt（见 [architecture.md](architecture.md#自定义-prompt)）。
+
+建议：让模型输出**名词性短词**而非完整句子，Lightroom 的关键词面板里长句子没法用。
+
+## NAS 相关
+
+### `No route to host` / 连接被掐断
+
+先确认网络通：
+
+```bash
+ping -c 3 192.168.1.10
+nc -vz 192.168.1.10 445
+```
+
+两个都通但程序连不上，几乎可以确定是 **SMB 协议版本**问题。程序已经做了自动降级，如果降级后仍失败，看报错里 SMB1 那部分的原因。
+
+海康 MAGE20 Pro / HIKSEMI OS 这类设备只支持 SMB1 的精简子集，已实测可用。
+
+### `STATUS_LOGON_FAILURE` / 账号密码错误
+
+- 本地账号：`domain` 留**空字符串**，别填主机名
+- 群晖：确认该账号对目标共享有读写权限
+- 账号可能被写成手机号（海康有些固件默认用手机号做账号）
+
+用 `nas-test` 先验证：
+
+```bash
+python3 -m ai_tag.cli nas-test --remote-dir "" --share Home1
+```
+
+### 共享名不对
+
+```bash
+# macOS
+smbutil view -N //账号@192.168.1.10
+
+# Linux
+smbclient -L //192.168.1.10 -U 账号
+```
+
+### 递归很慢
+
+每次列目录都是一次 SMB 往返。几万张照片的 NAS 会明显慢。
+
+缓解办法：
+
+- 别从共享根目录开始扫，直接指定到具体年份/相册目录
+- 用 `--dry-run` 先看会扫出多少张
+- 扫描过程有"已找到 N 张"的实时提示，能判断进度
+
+### 上传后照片变大了
+
+NAS 图片的流程是"下载 → 打标 → 回写 → 上传"。如果 XMP 写进内嵌段，文件确实会大几 KB——这是正常的，标签信息本身就要占空间。
+
+RAW 不受影响（只写 sidecar）。
+
+## XMP 相关
+
+### PNG 为什么没有生成 `.xmp` 文件
+
+**这是设计如此，不是 bug。** Adobe 系列对 PNG 只读内嵌 iTXt 块，不读同名 sidecar。写了也不会被识别。
+
+验证内嵌是否成功：
+
+```bash
+exiftool -XMP-dc:Subject photo.png
+```
+
+### Lightroom 里看不到标签
+
+1. 先用 exiftool 确认标签确实在文件里
+2. Lightroom 需要**重新读取元数据**：选中照片 → `元数据` 菜单 → `从文件中读取元数据`
+3. Lightroom 的"关键字"面板只显示扁平标签，`ai/婚礼` 会显示成一个叫 `ai` 的父级下的子标签——这是正常的层级结构
+
+### 不小心覆盖了人工标签
+
+理论上不会：程序只删 `ai/` 开头的标签。如果确实发生了，检查是不是给别的工具也写了 XMP，或者用了 `--overwrite-desc` 覆盖了描述。
+
+恢复办法：Lightroom 目录里有历史记录，可以回滚；或用备份。
+
+### 想清掉所有 AI 标签
+
+```bash
+# 先看有哪些
+exiftool -XMP-dc:Subject photo.jpg
+
+# 用 exiftool 批量清（谨慎，先在一个目录试）
+exiftool -XMP-dc:Subject-=ai/婚礼 photo.jpg
+```
+
+程序目前没有提供批量清除命令，因为这是不可逆操作，用 exiftool 手动控制更安全。
+
+## 性能相关
+
+### 太慢
+
+单张耗时主要在：
+
+1. 图片 base64 编码（大图慢）
+2. 上传给模型（受网络和图片大小影响）
+3. 模型推理（不可控）
+4. 写 XMP（很快）
+
+能优化的：**不要把 40MB 的 RAW 直接拿去打标**。RAW 的 `metadata_targets` 是只写 sidecar，所以打标用的是转换后的预览图最合适：
+
+```bash
+# 先批量导出 JPEG 预览
+# 对预览图打标（标签写进预览图）
+# 再把标签批量同步给 RAW（需要额外脚本）
+```
+
+这条路线需要自己做，程序没内置 RAW→JPEG 转换（避免引入 ImageMagick / dcraw 这类重依赖）。
+
+### `concurrency` 调高没效果
+
+当前版本是串行处理的，该字段预留未生效。真实并发会显著增加触发网关限流的风险，等有明确的批量并发需求再实现。
+
+## 其他
+
+### 打了标签，XMP 里却没有 `ai:taggedAt`
+
+检查是否用了 `--no-writeback`——这个参数只生成汇总 JSON，不碰照片。
+
+### 能把结果直接写进 Lightroom 目录吗
+
+不能，也不建议。写 XMP 让 Lightroom 自己读，是更稳妥的路线：Lightroom 目录是 SQLite，外部写入极易损坏，而且不同版本 schema 不同。
+
+### 支持视频吗
+
+不支持。当前只处理静态图片。
+
+### 能用本地模型吗
+
+只要你的本地模型服务暴露了 OpenAI 兼容的 `/chat/completions` 且支持 `image_url` 的 base64 输入（如 vLLM、LM Studio、Ollama 的 OpenAI 兼容层），改 `endpoint` 就能用。

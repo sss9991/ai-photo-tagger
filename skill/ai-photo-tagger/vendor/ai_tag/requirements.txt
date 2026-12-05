@@ -1,0 +1,5 @@
+# ai_tag 运行依赖
+# macOS 真机安装：pip3 install -r requirements.txt
+smbprotocol>=1.13.0   # SMB2/SMB3 访问（现代 NAS）
+pysmb>=1.2.9          # SMB1 访问（海康 HIKSEMI OS / MAGE20 Pro 等旧 SMB 设备）
+requests>=2.31.0      # OpenAI 兼容 HTTP 调用模型

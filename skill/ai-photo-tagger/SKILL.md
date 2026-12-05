@@ -1,7 +1,13 @@
 ---
 name: ai-photo-tagger
-description: 用视觉大模型批量给照片打标签，并把标签写回照片的 XMP 元数据（Lightroom / Adobe Bridge / digiKam 可读）。当用户要求「给照片打标签」「批量加关键词」「按内容整理照片」「给图片写描述」「给 NAS 上的照片打标」或提到 XMP / dc:subject / 相册自动分类时使用。
-version: "1.0.0"
+display_name: "AI 照片打标"
+display_name_en: "AI Photo Tagger"
+description: "用视觉大模型批量给照片打标签，并把标签写回照片的 XMP 元数据（Lightroom / Adobe Bridge / digiKam 可读）。当用户要求「给照片打标签」「批量加关键词」「按内容整理照片」「给图片写描述」「给 NAS 上的照片打标」或提到 XMP / dc:subject / 相册自动分类时使用。"
+description_zh: "用视觉大模型批量给照片打标签，并把关键词、描述和溯源信息写回照片的 XMP（Lightroom / Bridge / digiKam 可读）"
+description_en: "Batch tag photos with vision LLMs and write the tags back into XMP metadata readable by Lightroom, Bridge and digiKam."
+category: "media"
+author: "Schumi"
+version: "1.0.1"
 ---
 
 # AI 照片打标
@@ -43,22 +49,25 @@ export AITAG_NAS_PASSWORD="..."
 
 ## 安装
 
+本 skill **已内置 `vendor/ai_tag/`，解压即用**，不需要额外配置包路径。
+
 ```bash
 # 定位本 skill 的脚本目录（安装后通常在 ~/.claude/skills/ai-photo-tagger/）
 SKILL_DIR=~/.claude/skills/ai-photo-tagger
 
-# 核心依赖（本地照片打标够用）
+# 唯一必需依赖
 pip install requests
 
 # 如果要直连 NAS，再加 SMB 支持
 pip install smbprotocol pysmb
 ```
 
-脚本入口 `scripts/ai_tag_cli.py` 是自包含的，会自动定位 `ai_tag` 包：
+脚本入口 `scripts/ai_tag_cli.py` 会自动定位 `ai_tag` 包，查找顺序：
 
-- 优先用 skill 目录内的 `vendor/ai_tag/`
-- 其次用环境变量 `AI_TAG_HOME` 指向的目录
-- 再次在当前目录及向上查找 `ai_tag/`
+1. skill 目录内的 `vendor/ai_tag/`（随包分发，默认命中）
+2. 环境变量 `AI_TAG_HOME` 指向的目录（覆盖用，便于开发调试）
+3. 当前目录及各级父目录下的 `ai_tag/`
+4. skill 目录及各级父目录下的 `ai_tag/`
 
 ## 工作流
 

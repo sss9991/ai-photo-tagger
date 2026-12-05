@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ai-photo-tagger"
-version = "1.0.0"
+version = "1.0.1"
 description = "用视觉大模型批量给照片打标签，并把结果回写进照片的 XMP（Lightroom / Bridge / digiKam 可读）。"
 readme = "README.md"
 requires-python = ">=3.8"

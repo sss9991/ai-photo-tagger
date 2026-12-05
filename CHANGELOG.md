@@ -2,6 +2,27 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.0.1] - 2026-12-05
+
+修复 WorkBuddy 开放平台上传校验失败。
+
+### 修复
+
+- SKILL.md frontmatter 补充平台必需的四个展示字段：
+  `display_name`（中文展示名）、`display_name_en`（英文展示名）、
+  `description_zh`（中文描述）、`description_en`（英文描述）。
+  此前这些信息只写在 `workbuddy.json` 里，平台解析器只读 frontmatter，
+  导致报「缺少 Skill 中文展示名」等四项错误。
+- 补充 `category`、`author` 字段，与平台已上架 Skill 的元数据规范对齐。
+- `description` 字段保持不变，继续作为 Agent 触发匹配依据。
+
+### 变更
+
+- Skill 目录内置 `vendor/ai_tag/`，变为**自包含**分发：上传平台或解压到
+  任意 skills 目录后，脚本可直接定位到核心包，无需手动设置 `AI_TAG_HOME`
+  或复制目录。此前仓库内的 skill 不含 vendor，平台打包上传后会 ImportError。
+- 新增 `tools/sync_vendor.py`，用 `--check` 可在 CI 中校验两份代码是否漂移。
+
 ## [1.0.0] - 2026-12-05
 
 首个开源版本。此前为个人项目内部迭代，此处合并记录关键能力。

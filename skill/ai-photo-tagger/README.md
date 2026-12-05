@@ -5,20 +5,19 @@ Lightroom、Adobe Bridge、digiKam 都能直接读到。
 
 ## 安装
 
+本 Skill **自包含**，`vendor/ai_tag/` 已随包分发，解压即用，无需配置包路径。
+
 ```bash
 SKILL_DIR=~/.claude/skills/ai-photo-tagger    # 换成你的 skills 目录
 
-# 依赖
-pip install requests                 # 核心
-pip install smbprotocol pysmb        # 直连 NAS 时才需要
+# 唯一必需依赖
+pip install requests
 
-# 让脚本能找到 ai_tag 包
-export AI_TAG_HOME=/path/to/ai-photo-tagger
-
-# 或者把包装进 skill（离线安装）
-mkdir -p "$SKILL_DIR/vendor"
-cp -r /path/to/ai-photo-tagger/ai_tag "$SKILL_DIR/vendor/"
+# 直连 NAS 时才需要
+pip install smbprotocol pysmb
 ```
+
+> 只有做二次开发时，才需要把仓库根的 `ai_tag/` 用 `AI_TAG_HOME` 指过去覆盖 vendor。
 
 ## 配置
 
@@ -71,6 +70,8 @@ ai-photo-tagger/
 ├── config.template.json          配置模板
 ├── scripts/
 │   └── ai_tag_cli.py             入口包装（自动定位包与配置）
+├── vendor/
+│   └── ai_tag/                   核心包（随包分发，自包含）
 └── references/
     ├── agent-usage.md            命令模板、输出格式、决策树
     └── troubleshooting.md        按现象排查

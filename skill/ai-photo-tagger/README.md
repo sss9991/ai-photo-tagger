@@ -5,7 +5,7 @@ Lightroom、Adobe Bridge、digiKam 都能直接读到。
 
 ## 安装
 
-本 Skill **自包含**，`vendor/ai_tag/` 已随包分发，解压即用，无需配置包路径。
+本 Skill **自包含**，`ai_tag/` 包已随包分发（直接位于 skill 根目录下），解压即用，无需配置包路径。
 
 ```bash
 SKILL_DIR=~/.claude/skills/ai-photo-tagger    # 换成你的 skills 目录
@@ -17,7 +17,7 @@ pip install requests
 pip install smbprotocol pysmb
 ```
 
-> 只有做二次开发时，才需要把仓库根的 `ai_tag/` 用 `AI_TAG_HOME` 指过去覆盖 vendor。
+> 只有做二次开发时，才需要用 `AI_TAG_HOME` 指向仓库根，覆盖随包分发的版本。
 
 ## 配置
 
@@ -68,10 +68,13 @@ $CLI tag --model vision --remote photos/2026 -r
 ai-photo-tagger/
 ├── SKILL.md                      技能定义（agent 读这个）
 ├── config.template.json          配置模板
+├── ai_tag/                       核心包（随包分发，自包含）
+│   ├── __init__.py
+│   ├── config.py                 配置加载
+│   ├── cli.py                    命令行入口
+│   └── ...                       另有 6 个模块
 ├── scripts/
 │   └── ai_tag_cli.py             入口包装（自动定位包与配置）
-├── vendor/
-│   └── ai_tag/                   核心包（随包分发，自包含）
 └── references/
     ├── agent-usage.md            命令模板、输出格式、决策树
     └── troubleshooting.md        按现象排查

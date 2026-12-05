@@ -2,6 +2,26 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.0.2] - 2026-12-05
+
+修复 WorkBuddy 开放市场「目录层级超限」拒收。
+
+### 修复
+
+- Skill 包目录层级由三层压到两层。开放市场只接受
+  「根目录 / 二级目录 / 文件」，而原结构 `vendor/ai_tag/*.py` 是三层，
+  导致解析失败「目录层级超限 — Skill 包仅支持两级目录结构」。
+  现将核心包直接放在 skill 根下：`ai-photo-tagger/ai_tag/*.py`。
+- `scripts/ai_tag_cli.py` 查找顺序调整：优先 skill 根目录，其次保留
+  `vendor/ai_tag/` 兜底，旧版安装形态升级后仍可运行。
+
+### 变更
+
+- `tools/sync_vendor.py` 更名为 `tools/sync_skill_package.py`，
+  目标路径改为 `skill/ai-photo-tagger/ai_tag`。
+- `--check` 新增**目录层级校验**：任一文件超过两层即报错退出码 1，
+  防止后续改动再次触发平台拒收。
+
 ## [1.0.1] - 2026-12-05
 
 修复 WorkBuddy 开放平台上传校验失败。

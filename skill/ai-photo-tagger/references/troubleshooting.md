@@ -39,8 +39,8 @@ AITAG_CONFIG 环境变量
 # 方式一：告诉它包在哪
 export AI_TAG_HOME=/path/to/ai-photo-tagger
 
-# 方式二：把包复制进 skill
-cp -r /path/to/ai-photo-tagger/ai_tag "$SKILL_DIR/vendor/"
+# 方式二：把包复制到 skill 根目录
+cp -r /path/to/ai-photo-tagger/ai_tag "$SKILL_DIR/"
 ```
 
 ## 模型侧

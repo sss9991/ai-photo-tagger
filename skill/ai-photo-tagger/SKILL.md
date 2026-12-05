@@ -7,7 +7,7 @@ description_zh: "用视觉大模型批量给照片打标签，并把关键词、
 description_en: "Batch tag photos with vision LLMs and write the tags back into XMP metadata readable by Lightroom, Bridge and digiKam."
 category: "media"
 author: "Schumi"
-version: "1.0.1"
+version: "1.0.2"
 ---
 
 # AI 照片打标
@@ -49,7 +49,7 @@ export AITAG_NAS_PASSWORD="..."
 
 ## 安装
 
-本 skill **已内置 `vendor/ai_tag/`，解压即用**，不需要额外配置包路径。
+本 skill **已内置 `ai_tag/` 包，解压即用**，不需要额外配置包路径。
 
 ```bash
 # 定位本 skill 的脚本目录（安装后通常在 ~/.claude/skills/ai-photo-tagger/）
@@ -64,10 +64,11 @@ pip install smbprotocol pysmb
 
 脚本入口 `scripts/ai_tag_cli.py` 会自动定位 `ai_tag` 包，查找顺序：
 
-1. skill 目录内的 `vendor/ai_tag/`（随包分发，默认命中）
-2. 环境变量 `AI_TAG_HOME` 指向的目录（覆盖用，便于开发调试）
-3. 当前目录及各级父目录下的 `ai_tag/`
-4. skill 目录及各级父目录下的 `ai_tag/`
+1. skill 根目录下的 `ai_tag/`（随包分发，默认命中）
+2. skill 下旧版 `vendor/ai_tag/`（兼容早期安装形态）
+3. 环境变量 `AI_TAG_HOME` 指向的目录（覆盖用，便于开发调试）
+4. 当前目录及各级父目录下的 `ai_tag/`
+5. skill 目录及各级父目录下的 `ai_tag/`
 
 ## 工作流
 

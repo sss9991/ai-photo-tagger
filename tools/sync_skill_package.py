@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""把仓库根的 ai_tag 包同步进 Skill 目录，使 Skill 自包含。
+
+Skill 上传到 Agent 开放市场时，平台只打包 skill/ai-photo-tagger/ 这一个目录，
+且**只允许两级目录结构**（根目录/二级目录/文件）。因此核心包必须直接放在
+skill 根下：`ai-photo-tagger/ai_tag/*.py` 合法，而 `ai-photo-tagger/vendor/ai_tag/*.py`
+是三层，会被判为「目录层级超限」而拒绝。
+
+两份代码需要保持一致，本脚本负责这件事。
+
+用法：
+    python3 tools/sync_skill_package.py          # 同步
+    python3 tools/sync_skill_package.py --check  # 只校验（CI 用），不一致退出码 1
+"""
+
+from __future__ import annotations
+
+import argparse
+import filecmp
+import shutil
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SRC = ROOT / "ai_tag"
+DST = ROOT / "skill" / "ai-photo-tagger" / "ai_tag"
+
+# 只复制运行必需的文件；config.json 属于用户私有配置，绝不随包分发
+INCLUDE = [
+    "__init__.py",
+    "config.py",
+    "models.py",
+    "storage.py",
+    "tasks.py",
+    "writeback.py",
+    "xmp_tag.py",
+    "cli.py",
+    "config.example.json",
+    "requirements.txt",
+]
+
+
+def missing_or_diff() -> list[str]:
+    """返回不一致的文件名列表；空列表表示已同步。"""
+    bad: list[str] = []
+    for name in INCLUDE:
+        s = SRC / name
+        d = DST / name
+        if not s.is_file():
+            bad.append(f"{name}（源缺失）")
+        elif not d.is_file():
+            bad.append(f"{name}（目标缺失）")
+        elif not filecmp.cmp(s, d, shallow=False):
+            bad.append(f"{name}（内容不同）")
+    return bad
+
+
+def check_depth(base: Path, max_level: int = 2) -> list[str]:
+    """检查 base 下是否有超过 max_level 层的文件路径。"""
+    over: list[str] = []
+    for p in base.rglob("*"):
+        if p.is_file():
+            depth = len(p.relative_to(base).parts)
+            if depth > max_level:
+                over.append(f"{p.relative_to(base)}（{depth} 层）")
+    return over
+
+
+def sync() -> None:
+    DST.mkdir(parents=True, exist_ok=True)
+    for name in INCLUDE:
+        shutil.copy2(SRC / name, DST / name)
+    # 清掉可能残留的多余文件
+    for p in DST.iterdir():
+        if p.is_file() and p.name not in INCLUDE:
+            p.unlink()
+    print(f"已同步 {len(INCLUDE)} 个文件 → {DST.relative_to(ROOT)}")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="同步 ai_tag 到 Skill 目录")
+    ap.add_argument("--check", action="store_true", help="只检查，不写入")
+    args = ap.parse_args()
+
+    skill_dir = ROOT / "skill" / "ai-photo-tagger"
+
+    if args.check:
+        rc = 0
+        bad = missing_or_diff()
+        if bad:
+            print("Skill 目录与 ai_tag 不一致：", file=sys.stderr)
+            for b in bad:
+                print(f"  - {b}", file=sys.stderr)
+            print("请运行 python3 tools/sync_skill_package.py 修复。", file=sys.stderr)
+            rc = 1
+        else:
+            print(f"包内容一致，共 {len(INCLUDE)} 个文件。")
+
+        over = check_depth(skill_dir, 2)
+        if over:
+            print("发现超过两级目录（开放市场会拒收）：", file=sys.stderr)
+            for o in over:
+                print(f"  - {o}", file=sys.stderr)
+            rc = 1
+        else:
+            print("目录层级合规：最大 2 层。")
+        return rc
+
+    sync()
+    over = check_depth(skill_dir, 2)
+    if over:
+        print("警告：仍存在超过两级的目录：", file=sys.stderr)
+        for o in over:
+            print(f"  - {o}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -6,7 +6,9 @@ Skill 上传到 Agent 开放市场时，平台只打包 skill/ai-photo-tagger/ �
 skill 根下：`ai-photo-tagger/ai_tag/*.py` 合法，而 `ai-photo-tagger/vendor/ai_tag/*.py`
 是三层，会被判为「目录层级超限」而拒绝。
 
-两份代码需要保持一致，本脚本负责这件事。
+文件清单**自动发现**，不写死：源目录下所有 .py 加上 config.example.json
+与 requirements.txt 都同步。早期版本用写死的白名单，新增 imageprep.py 后
+漏同步，Skill 包在平台上一 import 就崩——这类遗漏是静默的，所以改成推导。
 
 用法：
     python3 tools/sync_skill_package.py          # 同步
@@ -25,25 +27,27 @@ ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "ai_tag"
 DST = ROOT / "skill" / "ai-photo-tagger" / "ai_tag"
 
-# 只复制运行必需的文件；config.json 属于用户私有配置，绝不随包分发
-INCLUDE = [
-    "__init__.py",
-    "config.py",
-    "models.py",
-    "storage.py",
-    "tasks.py",
-    "writeback.py",
-    "xmp_tag.py",
-    "cli.py",
-    "config.example.json",
-    "requirements.txt",
-]
+# 额外要带上的非 .py 文件
+EXTRA = ["config.example.json", "requirements.txt"]
+
+# 绝不随包分发：用户私有配置
+EXCLUDE = {"config.json"}
+
+
+def expected_files() -> list[str]:
+    """要同步的文件名清单，从源目录推导，避免新增模块被漏掉。"""
+    names = sorted(p.name for p in SRC.iterdir()
+                   if p.is_file() and p.suffix == ".py")
+    for name in EXTRA:
+        if (SRC / name).is_file() and name not in names:
+            names.append(name)
+    return [n for n in names if n not in EXCLUDE]
 
 
 def missing_or_diff() -> list[str]:
     """返回不一致的文件名列表；空列表表示已同步。"""
     bad: list[str] = []
-    for name in INCLUDE:
+    for name in expected_files():
         s = SRC / name
         d = DST / name
         if not s.is_file():
@@ -53,6 +57,13 @@ def missing_or_diff() -> list[str]:
         elif not filecmp.cmp(s, d, shallow=False):
             bad.append(f"{name}（内容不同）")
     return bad
+
+
+def extras_in_dst() -> list[str]:
+    """目标目录里多出来的、不该存在的文件。"""
+    allowed = set(expected_files())
+    return sorted(p.name for p in DST.iterdir()
+                  if p.is_file() and p.name not in allowed)
 
 
 def check_depth(base: Path, max_subdirs: int = 1) -> list[str]:
@@ -71,14 +82,13 @@ def check_depth(base: Path, max_subdirs: int = 1) -> list[str]:
 
 
 def sync() -> None:
+    names = expected_files()
     DST.mkdir(parents=True, exist_ok=True)
-    for name in INCLUDE:
+    for name in names:
         shutil.copy2(SRC / name, DST / name)
-    # 清掉可能残留的多余文件
-    for p in DST.iterdir():
-        if p.is_file() and p.name not in INCLUDE:
-            p.unlink()
-    print(f"已同步 {len(INCLUDE)} 个文件 → {DST.relative_to(ROOT)}")
+    for name in extras_in_dst():
+        (DST / name).unlink()
+    print(f"已同步 {len(names)} 个文件 → {DST.relative_to(ROOT)}")
 
 
 def main() -> int:
@@ -87,6 +97,7 @@ def main() -> int:
     args = ap.parse_args()
 
     skill_dir = ROOT / "skill" / "ai-photo-tagger"
+    names = expected_files()
 
     if args.check:
         rc = 0
@@ -98,7 +109,14 @@ def main() -> int:
             print("请运行 python3 tools/sync_skill_package.py 修复。", file=sys.stderr)
             rc = 1
         else:
-            print(f"包内容一致，共 {len(INCLUDE)} 个文件。")
+            print(f"包内容一致，共 {len(names)} 个文件。")
+
+        extra = extras_in_dst()
+        if extra:
+            print("Skill 目录存在多余文件：", file=sys.stderr)
+            for e in extra:
+                print(f"  - {e}", file=sys.stderr)
+            rc = 1
 
         over = check_depth(skill_dir, 1)
         if over:

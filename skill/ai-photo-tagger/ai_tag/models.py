@@ -95,7 +95,9 @@ class OpenAIChatClient:
     """OpenAI 兼容聊天补全客户端。"""
 
     def __init__(self, model_cfg: Dict[str, Any]) -> None:
-        self.id = model_cfg["id"]
+        # id 在 config._build_models 里已归一化；这里再兜一层，
+        # 让直接构造客户端的调用方（示例脚本 / 第三方代码）也不会崩。
+        self.id = model_cfg.get("id") or model_cfg.get("model") or "unnamed"
         self.display = model_cfg.get("display", self.id)
         self.endpoint = (model_cfg.get("endpoint") or "").rstrip("/")
         self.model = model_cfg.get("model") or self.id

@@ -126,6 +126,14 @@ def _load_file_cfg() -> Dict[str, Any]:
 
 def _build_models(file_cfg: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
     models = _deep_merge(DEFAULT_MODELS, file_cfg.get("models", {}) or {})
+    # 归一化：config.json 里的模型通常只写 endpoint/model/api_key，
+    # 没有 id/display。这里统一补齐，避免下游 OpenAIChatClient 读 model_cfg["id"]
+    # 时抛 KeyError。id 恒取 dict 的 key，display 缺省同 id。
+    for mid, m in list(models.items()):
+        if not isinstance(m, dict):
+            models[mid] = m = {}
+        m["id"] = mid
+        m.setdefault("display", mid)
     # 优先级：环境变量 > config.json > 内置默认值。
     # 环境变量非空时覆盖 config.json（与 nas 段逻辑保持一致）。
     for mid, m in models.items():

@@ -154,6 +154,69 @@ class ClientTest(unittest.TestCase):
             with self.assertRaises(M.ModelError):
                 client.tag_images([img])
 
+    def test_client_without_id_does_not_crash(self):
+        """配置里没有 id 字段时不能抛 KeyError（v1.0.2 的真实崩溃点）。"""
+        client = M.OpenAIChatClient({
+            "endpoint": "https://example.com/v1",
+            "model": "hy4flash",
+            "api_key": "test-key",
+            "vision": True,
+        })
+        self.assertEqual(client.id, "hy4flash")   # 回落到 model
+        self.assertEqual(client.display, "hy4flash")
+
+    def test_client_without_id_or_model(self):
+        client = M.OpenAIChatClient({
+            "endpoint": "https://example.com/v1",
+            "api_key": "test-key",
+        })
+        self.assertEqual(client.id, "unnamed")
+
+
+class ConfigModelNormalizeTest(unittest.TestCase):
+    """config.json 里的模型条目通常不写 id/display，加载时必须补齐。"""
+
+    def tearDown(self):
+        C.reset()
+
+    def test_user_model_gets_id_and_display(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "c.json"
+            p.write_text(json.dumps({"models": {"myvision": {
+                "endpoint": "https://x/v1",
+                "model": "myvision",
+                "api_key": "k",
+                "vision": True,
+            }}}), encoding="utf-8")
+            with mock.patch.dict(os.environ, {"AITAG_CONFIG": str(p)}):
+                C.reset()
+                m = C.load().model("myvision")
+                self.assertEqual(m["id"], "myvision")
+                self.assertEqual(m["display"], "myvision")
+
+    def test_client_for_user_model_works(self):
+        """端到端：client_for 不应因缺 id 而崩。"""
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "c.json"
+            p.write_text(json.dumps({"models": {"uv": {
+                "endpoint": "https://x/v1", "model": "uv",
+                "api_key": "k", "vision": True}}}), encoding="utf-8")
+            with mock.patch.dict(os.environ, {"AITAG_CONFIG": str(p)}):
+                C.reset()
+                client = M.client_for("uv", C.load())
+                self.assertEqual(client.id, "uv")
+                self.assertEqual(client.model, "uv")
+
+    def test_explicit_display_preserved(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "c.json"
+            p.write_text(json.dumps({"models": {"vm": {
+                "display": "我的模型", "endpoint": "https://x/v1",
+                "model": "vm", "api_key": "k"}}}), encoding="utf-8")
+            with mock.patch.dict(os.environ, {"AITAG_CONFIG": str(p)}):
+                C.reset()
+                self.assertEqual(C.load().model("vm")["display"], "我的模型")
+
 
 class TaskTest(unittest.TestCase):
     def tearDown(self):

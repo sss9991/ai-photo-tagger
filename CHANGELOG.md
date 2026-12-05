@@ -2,6 +2,29 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.0.4] - 2026-12-05
+
+修复用户自定义模型打标时崩溃 `KeyError: 'id'`。
+
+### 修复
+
+- `config._build_models` 归一化模型条目：`config.json` 里通常只写
+  `endpoint` / `model` / `api_key`，不含 `id` / `display`，而
+  `OpenAIChatClient.__init__` 直接读 `model_cfg["id"]`，导致
+  `tag` 一进入实际请求就崩。现在加载时统一补 `id`（取映射的 key）
+  与 `display`（缺省同 `id`）。
+- `OpenAIChatClient.__init__` 再加一层兜底：`id` 依次取
+  `id` → `model` → `"unnamed"`，示例脚本或第三方直接构造客户端也不会崩。
+- 这是 v1.0.0 脱敏改写 `DEFAULT_MODELS` 时引入的回归——内置默认模型带
+  `id`，掩盖了用户配置缺 `id` 的路径。
+
+### 测试
+
+- 新增 `test_client_without_id_does_not_crash`、
+  `test_client_without_id_or_model`，以及 `ConfigModelNormalizeTest`
+  三个用例（补齐 id/display、`client_for` 端到端、显式 display 不被覆盖）。
+- 测试总数 51 → 56。
+
 ## [1.0.3] - 2026-12-05
 
 修复「明明配了 config.json，却报未知模型」。

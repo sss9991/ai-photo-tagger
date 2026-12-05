@@ -2,4 +2,8 @@
 # macOS 真机安装：pip3 install -r requirements.txt
 smbprotocol>=1.13.0   # SMB2/SMB3 访问（现代 NAS）
 pysmb>=1.2.9          # SMB1 访问（海康 HIKSEMI OS / MAGE20 Pro 等旧 SMB 设备）
+pillow>=9.0.0         # 上传前缩放（必需）
 requests>=2.31.0      # OpenAI 兼容 HTTP 调用模型
+
+# 可选：相机 RAW 找不到内嵌 JPEG 预览时用于完整解码
+# pip3 install rawpy

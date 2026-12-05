@@ -6,7 +6,9 @@
       "api_key": "",
       "vision": true,
       "max_images_per_request": 1,
-      "extra": { "temperature": 0.2 }
+      "extra": {
+        "temperature": 0.2
+      }
     }
   },
   "nas": {
@@ -20,5 +22,6 @@
   },
   "batch_size": 8,
   "concurrency": 2,
+  "max_edge": 1536,
   "output_dir": "output"
 }

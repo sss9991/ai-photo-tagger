@@ -16,13 +16,13 @@ from __future__ import annotations
 
 import base64
 import json
-import mimetypes
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
+from . import imageprep as I
 try:
     from . import config as C
 except ImportError:
@@ -42,25 +42,33 @@ class TagResult:
     model_id: str = ""
     model_display: str = ""
     tagged_at: str = ""          # ISO 8601 打标签时间
+    upload_info: str = ""        # 实际上传内容描述，如「缩略图 1536×1024（源 6000×4000）」
     raw: Dict[str, Any] = field(default_factory=dict)
 
 
-def _image_data_url(path: Path) -> str:
-    mime = mimetypes.guess_type(str(path))[0] or "image/jpeg"
-    data = base64.b64encode(path.read_bytes()).decode("ascii")
-    return f"data:{mime};base64,{data}"
+def _image_data_url(path: Path, max_edge: Optional[int] = I.DEFAULT_MAX_EDGE):
+    """把图片转成 data URL，同时返回上传内容的描述信息。
+
+    尺寸处理在 imageprep 里完成：位图按需缩放，RAW 先提取内嵌预览或解码。
+    注意这里只影响送到模型的内容，回写目标始终是原始文件路径。
+    """
+    prepared = I.prepare(path, max_edge)
+    b64 = base64.b64encode(prepared.data).decode("ascii")
+    return f"data:{prepared.mime};base64,{b64}", prepared
 
 
-def _build_messages(prompt: str, image_paths: Sequence[Path]) -> List[Dict[str, Any]]:
+def _build_messages(prompt: str, image_paths: Sequence[Path],
+                    max_edge: Optional[int] = I.DEFAULT_MAX_EDGE) -> List[Dict[str, Any]]:
     """构造 OpenAI 兼容的 messages。多模态时图片放在用户消息里。"""
     if not image_paths:
         return [{"role": "user", "content": prompt}]
 
     content: List[Dict[str, Any]] = [{"type": "text", "text": prompt}]
     for p in image_paths:
+        url, _prep = _image_data_url(p, max_edge)
         content.append({
             "type": "image_url",
-            "image_url": {"url": _image_data_url(p)},
+            "image_url": {"url": url},
         })
     return [{"role": "user", "content": content}]
 
@@ -119,8 +127,13 @@ class OpenAIChatClient:
         return self.endpoint + "/chat/completions"
 
     def tag_images(self, image_paths: Sequence[Path],
-                   prompt: str = DEFAULT_PROMPT) -> TagResult:
-        """对一张（或多张）图片打标签。返回 TagResult。"""
+                   prompt: str = DEFAULT_PROMPT,
+                   max_edge: Optional[int] = I.DEFAULT_MAX_EDGE) -> TagResult:
+        """对一张（或多张）图片打标签。返回 TagResult。
+
+        max_edge 控制上传内容的尺寸：None 表示不缩放，默认 1536 长边。
+        缩略图只在内存中生成，回写仍指向原始文件。
+        """
         if not image_paths:
             raise ModelError("没有传入任何图片")
 
@@ -131,9 +144,19 @@ class OpenAIChatClient:
         # 限制单次图片数量
         paths = list(image_paths)[: self.max_images] if self.max_images > 0 else list(image_paths)
 
+        content: List[Dict[str, Any]] = [{"type": "text", "text": prompt}]
+        uploads: List[str] = []
+        for p in paths:
+            try:
+                url, prep = _image_data_url(p, max_edge)
+            except I.ImagePrepError as exc:
+                raise ModelError(f"准备上传内容失败：{exc}") from exc
+            content.append({"type": "image_url", "image_url": {"url": url}})
+            uploads.append(prep.describe())
+
         payload: Dict[str, Any] = {
             "model": self.model,
-            "messages": _build_messages(prompt, paths),
+            "messages": [{"role": "user", "content": content}],
         }
         payload.update(self.extra)
 
@@ -174,6 +197,7 @@ class OpenAIChatClient:
             model_id=self.id,
             model_display=self.display,
             tagged_at=_dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+            upload_info="; ".join(uploads),
             raw=parsed,
         )
 

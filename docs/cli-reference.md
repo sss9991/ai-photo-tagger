@@ -81,9 +81,39 @@ python3 -m ai_tag.cli tag --model M --dir ~/Pictures --recursive
 | `--no-writeback` | 只打标签生成汇总 JSON，不回写照片 |
 | `--overwrite-desc` | 用 AI 描述覆盖已有描述（默认只在描述为空时写） |
 
+### 上传尺寸（`--max-size`）
+
+视觉模型按像素计费，原图直传很贵。默认会先把图片缩到长边 1536 再上传。
+
+| 写法 | 效果 |
+|---|---|
+| 不传 | 用配置文件里的 `max_edge`（缺省 1536） |
+| `--max-size 1024` | 自定义长边上限 |
+| `--max-size original` | 原尺寸，不缩放（`0`、`off` 等价） |
+
+```bash
+# 成本优先：缩到 1024
+python3 -m ai_tag.cli tag --model M --dir ~/Pictures -r --max-size 1024
+
+# 细节优先：原图直传
+python3 -m ai_tag.cli tag --model M --dir ~/Pictures -r --max-size original
+```
+
+几条实际行为：
+
+- **本来就够小的图不重编码**，直接原字节上传，避免画质二次损失
+- **缩略图只在内存里**，不落地、不产生临时文件
+- **RAW 无论哪种模式都会先解码**成 JPEG——模型读不了 ARW/NEF 这类容器。
+  `--max-size original` 对 RAW 的含义是「不缩放」，不是「上传原始字节」
+- `--dry-run` 会逐张打印将要上传的尺寸和字节数，先看一眼再跑
+
+> 参考量级：4000×3000（12MP）的 JPEG 缩到 1536 长边约 1.8MP，
+> 像素数降到约 1/7，输入 token 同比例下降。
+
 ### 支持的图片格式
 
-`.jpg` `.jpeg` `.png` `.arw` `.nef` `.cr2` `.cr3` `.heic` `.webp` `.tif` `.tiff` `.dng`
+`.jpg` `.jpeg` `.png` `.arw` `.sr2` `.srf` `.cr2` `.cr3` `.nef` `.nrw` `.raf`
+`.orf` `.rw2` `.pef` `.dng` `.3fr` `.iiq` `.rwl` `.x3f` `.heic` `.webp` `.tif` `.tiff`
 （扩展名大小写不敏感）
 
 ### 递归时自动跳过的内容

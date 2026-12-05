@@ -36,9 +36,11 @@ from typing import Callable, Iterable, Optional
 try:
     # 正常情况：作为包的一部分运行（python3 -m ai_tag.cli）
     from . import config as C
+    from . import imageprep as I
     from . import models as M
     from . import storage as S
     from . import tasks as T
+    from . import xmp_tag as X
 except ImportError:
     # 兜底：直接 python3 cli.py 运行时，把 cli.py 所在目录加入 sys.path，
     # 然后用「模块名」导入同目录下的兄弟模块（不依赖目录名叫 ai_tag）。
@@ -46,12 +48,15 @@ except ImportError:
     if str(_here) not in sys.path:
         sys.path.insert(0, str(_here))
     import config as C
+    import imageprep as I
     import models as M
     import storage as S
     import tasks as T
+    import xmp_tag as X
 
-IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".arw", ".nef", ".cr2", ".cr3",
-              ".heic", ".webp", ".tif", ".tiff", ".dng"}
+# 扫描范围直接复用 xmp_tag 的格式定义，避免两处维护出现偏差
+# （此前 cli 里少写了 cr2/orf/rw2 等，导致这些 RAW 扫不到）
+IMAGE_EXTS = X.IMAGE_EXTS
 
 # 递归时要跳过的目录：NAS / 操作系统的缩略图、回收站、索引库等，
 # 这些目录里没有用户照片，扫进去只会拖慢速度、产生大量失败。
@@ -299,6 +304,20 @@ def cmd_tag(args):
         print(f"错误：{exc}", file=sys.stderr)
         return 2
 
+    # 尺寸策略：命令行 > 配置 > 内置默认 1536
+    # 注意 args.max_size 为 None 表示「没传」而不是「原尺寸」，
+    # 用户要原尺寸需显式写 --max-size original 或 --max-size 0。
+    try:
+        if args.max_size is None:
+            max_edge = cfg.max_edge
+        else:
+            max_edge = I.normalize_max_edge(args.max_size)
+    except ValueError as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 2
+    size_desc = ("原尺寸" if max_edge is None
+                 else f"缩略图，长边 ≤ {max_edge}px")
+
     mode = "递归扫描（含所有子目录）" if args.recursive else "仅扫描当前目录（不含子目录）"
     images = []
     if args.dir:
@@ -347,9 +366,17 @@ def cmd_tag(args):
         return 2
 
     print(f"共 {len(images)} 张待打标，模型 {args.model}")
+    print(f"上传尺寸：{size_desc}")
     if args.dry_run:
         for img in images:
-            print("  -", img.local or img.remote)
+            label = img.local or img.remote
+            if img.local:
+                try:
+                    prep = I.prepare(Path(img.local), max_edge)
+                    label += f"  →  {prep.describe()}，{len(prep.data):,} 字节"
+                except I.ImagePrepError as exc:
+                    label += f"  →  无法准备：{exc}"
+            print("  -", label)
         print(f"（--dry-run：只列出 {len(images)} 张，未调用模型）")
         return 0
 
@@ -358,7 +385,8 @@ def cmd_tag(args):
     try:
         T.run_task(task, progress_cb=reporter,
                    writeback=not args.no_writeback,
-                   overwrite_desc=args.overwrite_desc)
+                   overwrite_desc=args.overwrite_desc,
+                   max_edge=max_edge)
     except (C.ConfigError, S.StorageError) as exc:
         reporter.finish()
         print(f"任务中断：{exc}", file=sys.stderr)
@@ -415,6 +443,11 @@ def build_parser():
                    help="递归扫描指定目录及其所有子目录（本地与 NAS 都支持）；"
                         "不加时只处理该目录这一层的图片")
     t.add_argument("--dry-run", action="store_true")
+    t.add_argument("--max-size", "--max-size-edge", dest="max_size",
+                   default=None, metavar="N|original",
+                   help="上传前缩略图的长边上限像素，默认取配置（1536）。"
+                        "传 original / 0 使用原尺寸，不缩放。"
+                        "相机 RAW（ARW/NEF/CR2…）无论哪种模式都会先解码成 JPEG。")
     t.add_argument("--no-writeback", action="store_true",
                    help="打标签但不回写 XMP（只生成结果汇总）")
     t.add_argument("--overwrite-desc", action="store_true",

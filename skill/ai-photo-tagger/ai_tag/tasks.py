@@ -45,6 +45,10 @@ class TaskError(RuntimeError):
     pass
 
 
+# 哨兵：区分「调用方没传 max_edge」（用配置默认值）与「显式要求原尺寸」（None）
+_UNSET = object()
+
+
 @dataclass
 class ImageRef:
     """一张待打标签的图片。本地路径或 NAS 远程路径二选一。"""
@@ -69,6 +73,7 @@ class Task:
     error: str = ""
     current: str = ""                # 当前正在处理的图片（本地路径或远程路径）
     phase: str = ""                  # 进度阶段："start"（开始处理）/ "done"（刚处理完）
+    max_edge: Optional[int] = None   # 上传前缩略图长边上限；None = 原尺寸
 
     def to_dict(self) -> Dict[str, Any]:
         d = asdict(self)
@@ -117,16 +122,23 @@ def run_task(task: Task, *, progress_cb: Optional[Callable[[Dict[str, Any]], Non
              cfg: Optional[C.Config] = None,
              writeback: bool = True,
              overwrite_desc: bool = False,
+             max_edge: Any = _UNSET,
              access: Optional[S.FileAccess] = None) -> Task:
     """同步执行任务。progress_cb 每完成一张回调一次进度。
 
     writeback=True（默认）时，每张图打标后回写 XMP；回写失败只记录在该结果
     的 writeback_error 字段，不阻断打标签、不计入 failures。
 
+    max_edge：上传前把图片缩到长边不超过该像素数（控制 token 成本）。
+    None 表示不缩放。RAW 无论何种模式都会先解码——模型不吃 ARW/NEF 容器。
+
     access：可传入一个已打开的 NAS 访问对象复用连接（避免调用方先列目录、
     再重新建立一次 SMB 连接）。传入时**由调用方负责关闭**，本函数不关它。
     """
     cfg = cfg or C.load()
+    if max_edge is _UNSET:
+        max_edge = cfg.max_edge          # 未指定时用配置（默认 1536）
+    task.max_edge = max_edge
     task.status = RUNNING
     task.started_at = datetime.now().astimezone().isoformat(timespec="seconds")
     task.results = []
@@ -150,7 +162,7 @@ def run_task(task: Task, *, progress_cb: Optional[Callable[[Dict[str, Any]], Non
                 progress_cb(task.progress())
             try:
                 local = _resolve_local(img, access, tmp_dir, i)
-                result = client.tag_images([local])
+                result = client.tag_images([local], max_edge=max_edge)
                 rec = asdict(result)
                 # 回写 XMP（默认开启；失败不阻断打标签，单独记录）
                 if writeback:

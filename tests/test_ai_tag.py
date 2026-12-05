@@ -26,6 +26,7 @@ sys.path.insert(0, str(ROOT / "ai_tag"))   # 允许以顶层模块形式导入
 
 try:
     from ai_tag import config as C        # noqa: E402
+    from ai_tag import imageprep as P     # noqa: E402
     from ai_tag import models as M        # noqa: E402
     from ai_tag import storage as S       # noqa: E402
     from ai_tag import tasks as T         # noqa: E402
@@ -33,6 +34,7 @@ try:
     from ai_tag import xmp_tag as X       # noqa: E402
 except ImportError:
     import config as C                    # noqa: E402
+    import imageprep as P                 # noqa: E402
     import models as M                    # noqa: E402
     import storage as S                   # noqa: E402
     import tasks as T                     # noqa: E402
@@ -111,17 +113,23 @@ class ClientTest(unittest.TestCase):
     def _make_client(self, vision=True):
         return M.OpenAIChatClient({
             "id": "example",
-            "display": "DeepSeek V4.1 Flash",
+            "display": "Example Vision",
             "endpoint": "https://example.com/v1",
             "model": "example",
             "api_key": "test-key",
             "vision": vision,
         })
 
+    def _real_jpeg(self, d, size=(64, 48)):
+        """生成真实 JPEG。上传链路现在要真正解码，假字节不再可行。"""
+        from PIL import Image
+        img = Path(d) / "a.jpg"
+        Image.new("RGB", size, (100, 150, 200)).save(img)
+        return img
+
     def test_build_messages_multimodal(self):
         with tempfile.TemporaryDirectory() as d:
-            img = Path(d) / "a.jpg"
-            img.write_bytes(b"\xff\xd8fake")
+            img = self._real_jpeg(d)
             msgs = M._build_messages("描述这张图", [img])
             content = msgs[0]["content"]
             self.assertEqual(content[0]["type"], "text")
@@ -135,8 +143,7 @@ class ClientTest(unittest.TestCase):
                 '{"tags":["晨雾","梯田"],"description":"山谷晨雾"}'}}]
         }
         with tempfile.TemporaryDirectory() as d:
-            img = Path(d) / "a.jpg"
-            img.write_bytes(b"\xff\xd8fake")
+            img = self._real_jpeg(d)
             with mock.patch("urllib.request.urlopen") as m:
                 m.return_value.__enter__.return_value.read.return_value = \
                     json.dumps(fake_resp).encode()
@@ -149,8 +156,7 @@ class ClientTest(unittest.TestCase):
     def test_non_vision_model_rejects_images(self):
         client = self._make_client(vision=False)
         with tempfile.TemporaryDirectory() as d:
-            img = Path(d) / "a.jpg"
-            img.write_bytes(b"x")
+            img = self._real_jpeg(d)
             with self.assertRaises(M.ModelError):
                 client.tag_images([img])
 
@@ -158,12 +164,12 @@ class ClientTest(unittest.TestCase):
         """配置里没有 id 字段时不能抛 KeyError（v1.0.2 的真实崩溃点）。"""
         client = M.OpenAIChatClient({
             "endpoint": "https://example.com/v1",
-            "model": "hy4flash",
+            "model": "myvision",
             "api_key": "test-key",
             "vision": True,
         })
-        self.assertEqual(client.id, "hy4flash")   # 回落到 model
-        self.assertEqual(client.display, "hy4flash")
+        self.assertEqual(client.id, "myvision")   # 回落到 model
+        self.assertEqual(client.display, "myvision")
 
     def test_client_without_id_or_model(self):
         client = M.OpenAIChatClient({
@@ -218,6 +224,217 @@ class ConfigModelNormalizeTest(unittest.TestCase):
                 self.assertEqual(C.load().model("vm")["display"], "我的模型")
 
 
+class MaxEdgeParseTest(unittest.TestCase):
+    """--max-size 取值解析：整数 / original / 0 / None 的语义。"""
+
+    def test_int_passthrough(self):
+        self.assertEqual(P.normalize_max_edge(1536), 1536)
+        self.assertEqual(P.normalize_max_edge("800"), 800)
+
+    def test_original_tokens(self):
+        for v in (None, 0, -1, "0", "original", "ORIGINAL", "off", "none", "full", ""):
+            self.assertIsNone(P.normalize_max_edge(v), msg=f"{v!r} 应表示原尺寸")
+
+    def test_invalid_raises(self):
+        with self.assertRaises(ValueError):
+            P.normalize_max_edge("huge")
+        with self.assertRaises(ValueError):
+            P.normalize_max_edge(True)
+
+
+class ImagePrepTest(unittest.TestCase):
+    """上传前的尺寸处理。核心断言是「送出去的像素」而不是「有没有报错」。"""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _img(self, name, size, mode="RGB", color=(120, 160, 210)):
+        from PIL import Image
+        p = self.tmp / name
+        im = Image.new(mode, size, color if mode != "RGBA" else (120, 160, 210, 128))
+        im.save(p)
+        return p
+
+    def test_large_jpeg_downscaled_to_default(self):
+        p = self._img("big.jpg", (4000, 3000))
+        prep = P.prepare(p)
+        self.assertEqual(max(prep.size if hasattr(prep, "size") else (prep.width, prep.height)),
+                         P.DEFAULT_MAX_EDGE)
+        self.assertEqual(prep.origin, "resized")
+        self.assertEqual(prep.mime, "image/jpeg")
+        from PIL import Image
+        import io
+        with Image.open(io.BytesIO(prep.data)) as im:
+            self.assertEqual(max(im.size), 1536)
+
+    def test_keeps_aspect_ratio(self):
+        p = self._img("wide.jpg", (4000, 1000))
+        prep = P.prepare(p, 1000)
+        self.assertEqual((prep.width, prep.height), (1000, 250))
+
+    def test_small_image_not_reencoded(self):
+        """本来就够小：直接原字节，不重编码，避免无谓画质损失。"""
+        p = self._img("small.jpg", (800, 600))
+        original = p.read_bytes()
+        prep = P.prepare(p, 1536)
+        self.assertEqual(prep.origin, "original")
+        self.assertEqual(prep.data, original)
+
+    def test_original_mode_keeps_bytes(self):
+        p = self._img("big2.jpg", (4000, 3000))
+        original = p.read_bytes()
+        prep = P.prepare(p, None)
+        self.assertEqual(prep.origin, "original")
+        self.assertEqual(prep.data, original)
+
+    def test_custom_size(self):
+        p = self._img("c.jpg", (3000, 2000))
+        prep = P.prepare(p, 640)
+        self.assertEqual(max(prep.width, prep.height), 640)
+
+    def test_png_alpha_flattened_to_white(self):
+        """PNG 透明区域转 JPEG 时铺白底，不能变成黑块。"""
+        p = self._img("t.png", (2000, 2000), mode="RGBA")
+        prep = P.prepare(p, 500)
+        self.assertEqual(prep.mime, "image/jpeg")
+        from PIL import Image
+        import io
+        with Image.open(io.BytesIO(prep.data)) as im:
+            self.assertEqual(im.mode, "RGB")
+            # 半透明前景铺白底后应明显变亮（原色 R=120）
+            self.assertGreater(im.getpixel((0, 0))[0], 180)
+
+    def test_describe_mentions_source(self):
+        p = self._img("d.jpg", (3000, 2000))
+        self.assertIn("源 3000×2000", P.prepare(p, 800).describe())
+
+    def test_missing_file_raises(self):
+        with self.assertRaises(P.ImagePrepError):
+            P.prepare(self.tmp / "nope.jpg")
+
+
+class EmbeddedPreviewTest(unittest.TestCase):
+    """RAW 内嵌 JPEG 预览的提取。模拟真实相机文件的结构：容器里塞多张 JPEG。"""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    @staticmethod
+    def _jpeg_bytes(size, color=(30, 60, 90)):
+        import io
+        from PIL import Image
+        buf = io.BytesIO()
+        Image.new("RGB", size, color).save(buf, format="JPEG", quality=80)
+        return buf.getvalue()
+
+    def _fake_arw(self, previews):
+        """伪 ARW：TIFF 小端头 + 若干 JPEG，模拟容器布局。"""
+        data = b"II*\x00" + b"\x00" * 64
+        for size in previews:
+            data += b"\x00" * 32 + self._jpeg_bytes(size) + b"\x00" * 32
+        p = self.tmp / "fake.ARW"
+        p.write_bytes(data)
+        return p
+
+    def test_extracts_largest_preview(self):
+        p = self._fake_arw([(160, 120), (1600, 1067)])
+        data = p.read_bytes()
+        jpeg = P.extract_embedded_jpeg(data)
+        self.assertIsNotNone(jpeg)
+        size = P._jpeg_size(jpeg)
+        self.assertEqual(size, (1600, 1067))
+
+    def test_ignores_tiny_thumbnails(self):
+        """只有 160px 小图时不算有效预览（无识别价值）。"""
+        p = self._fake_arw([(160, 120)])
+        self.assertIsNone(P.extract_embedded_jpeg(p.read_bytes()))
+
+    def test_raw_preview_is_resized(self):
+        p = self._fake_arw([(1600, 1067)])
+        prep = P.prepare(p, 800)
+        self.assertEqual(prep.origin, "raw-preview")
+        self.assertEqual(max(prep.width, prep.height), 800)
+        self.assertEqual(prep.mime, "image/jpeg")
+
+    def test_raw_original_mode_still_decodes(self):
+        """--max-size original 对 RAW 意味着「不缩放」，不能把 ARW 原始字节发出去。"""
+        p = self._fake_arw([(1600, 1067)])
+        prep = P.prepare(p, None)
+        self.assertEqual(prep.origin, "raw-preview")
+        self.assertEqual((prep.width, prep.height), (1600, 1067))
+        self.assertEqual(prep.mime, "image/jpeg")
+        # 一定不是原始 ARW 字节
+        self.assertLess(len(prep.data), p.stat().st_size)
+
+    def test_undecodable_raw_raises_with_hint(self):
+        p = self.tmp / "broken.ARW"
+        p.write_bytes(b"II*\x00" + b"\x00" * 200)
+        with self.assertRaises(P.ImagePrepError) as ctx:
+            P.prepare(p, 1536)
+        self.assertIn("rawpy", str(ctx.exception))
+
+
+class UploadSizeIntegrationTest(unittest.TestCase):
+    """确认 max_edge 一路传到模型客户端的 messages 里。"""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_build_messages_applies_max_edge(self):
+        from PIL import Image
+        p = self.tmp / "big.jpg"
+        Image.new("RGB", (3000, 2000), (10, 20, 30)).save(p)
+        msgs = M._build_messages("hi", [p], max_edge=500)
+        url = msgs[0]["content"][1]["image_url"]["url"]
+        self.assertTrue(url.startswith("data:image/jpeg;base64,"))
+        import base64
+        import io
+        raw = base64.b64decode(url.split(",", 1)[1])
+        with Image.open(io.BytesIO(raw)) as im:
+            self.assertEqual(max(im.size), 500)
+
+    def test_build_messages_original_mode(self):
+        from PIL import Image
+        p = self.tmp / "big2.jpg"
+        Image.new("RGB", (2000, 1500), (10, 20, 30)).save(p)
+        msgs = M._build_messages("hi", [p], max_edge=None)
+        url = msgs[0]["content"][1]["image_url"]["url"]
+        import base64
+        import io
+        raw = base64.b64decode(url.split(",", 1)[1])
+        with Image.open(io.BytesIO(raw)) as im:
+            self.assertEqual(im.size, (2000, 1500))
+
+    def test_tag_images_records_upload_info(self):
+        from PIL import Image
+        p = self.tmp / "u.jpg"
+        Image.new("RGB", (3000, 2000), (10, 20, 30)).save(p)
+        client = M.OpenAIChatClient({
+            "id": "m", "endpoint": "https://example.com/v1",
+            "model": "m", "api_key": "k", "vision": True,
+        })
+        fake = {"choices": [{"message": {"content":
+            '{"tags":["a"],"description":"b"}'}}]}
+        with mock.patch("urllib.request.urlopen") as m:
+            m.return_value.__enter__.return_value.read.return_value = \
+                json.dumps(fake).encode()
+            result = client.tag_images([p], max_edge=512)
+        self.assertIn("512×341", result.upload_info)
+        self.assertIn("源 3000×2000", result.upload_info)
+
+
 class TaskTest(unittest.TestCase):
     def tearDown(self):
         C.reset()
@@ -254,11 +471,11 @@ class TaskTest(unittest.TestCase):
 
             def fake_client(model_id, _cfg):
                 c = mock.MagicMock()
-                def tag(images):
+                def tag(images, **kwargs):
                     return M.TagResult(
                         image_path=str(images[0]), tags=["测试"],
                         description="", model_id=model_id,
-                        model_display="DeepSeek V4.1 Flash",
+                        model_display="Example Vision",
                         tagged_at="2026-12-04T00:00:00+08:00")
                 c.tag_images.side_effect = tag
                 return c
@@ -318,7 +535,7 @@ class TaskTest(unittest.TestCase):
 
             def fake_client(model_id, _cfg):
                 c = mock.MagicMock()
-                c.tag_images.side_effect = lambda images: M.TagResult(
+                c.tag_images.side_effect = lambda images, **kw: M.TagResult(
                     image_path=str(images[0]), tags=["t"], description="",
                     model_id=model_id, model_display="x",
                     tagged_at="2026-12-05T00:00:00+08:00")
@@ -344,7 +561,7 @@ class TaskTest(unittest.TestCase):
 
             def fake_client(model_id, _cfg):
                 c = mock.MagicMock()
-                c.tag_images.side_effect = lambda images: M.TagResult(
+                c.tag_images.side_effect = lambda images, **kw: M.TagResult(
                     image_path=str(images[0]), tags=["t"], description="",
                     model_id=model_id, model_display="x",
                     tagged_at="2026-12-05T00:00:00+08:00")
@@ -481,7 +698,7 @@ class WritebackTest(unittest.TestCase):
         C.reset()
 
     def _result(self, tags, desc="", model_id="example",
-                model_display="DeepSeek V4.1 Flash",
+                model_display="Example Vision",
                 tagged_at="2026-12-04T13:00:00+08:00"):
         return M.TagResult(image_path="", tags=tags, description=desc,
                            model_id=model_id, model_display=model_display,
@@ -508,7 +725,7 @@ class WritebackTest(unittest.TestCase):
             self.assertEqual(desc, "山谷晨雾")
             meta = WB.read_ai_meta(tree)
             self.assertEqual(meta["model"], "example")
-            self.assertEqual(meta["modelDisplay"], "DeepSeek V4.1 Flash")
+            self.assertEqual(meta["modelDisplay"], "Example Vision")
             self.assertEqual(meta["taggedAt"], "2026-12-04T13:00:00+08:00")
 
     def test_png_itxt_embed(self):
@@ -717,7 +934,7 @@ class ProgressTest(unittest.TestCase):
 
             def fake_client(model_id, _cfg):
                 c = mock.MagicMock()
-                c.tag_images.side_effect = lambda images: M.TagResult(
+                c.tag_images.side_effect = lambda images, **kw: M.TagResult(
                     image_path=str(images[0]), tags=["测试"], description="",
                     model_id=model_id, model_display="x",
                     tagged_at="2026-12-05T00:00:00+08:00")

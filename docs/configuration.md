@@ -64,6 +64,7 @@ python3 -m ai_tag.cli models --verbose
   },
   "batch_size": 8,
   "concurrency": 1,
+  "max_edge": 1536,
   "output_dir": "output"
 }
 ```
@@ -100,7 +101,21 @@ python3 -m ai_tag.cli models --verbose
 |---|---|---|
 | `batch_size` | 8 | 预留，当前逐张处理 |
 | `concurrency` | 1 | 并发数，调高前确认网关不限流 |
+| `max_edge` | `1536` | 上传前缩略图长边上限（像素）。设 `0` 或 `null` 表示原尺寸 |
 | `output_dir` | `output` | 结果汇总 JSON 与临时文件目录 |
+
+### max_edge 怎么选
+
+图像 token 大致与像素数成正比，缩一半边长就降到 1/4。
+
+| 取值 | 适用 |
+|---|---|
+| `2048` | 需要看清细小文字、纹理细节 |
+| `1536` | 默认。主体/场景/光线识别足够，成本合理 |
+| `1024` | 大批量粗筛，成本最低 |
+| `0` / `null` | 不缩放。仅在模型必须看原图时用 |
+
+命令行 `--max-size` 覆盖此值。
 
 ## 环境变量
 

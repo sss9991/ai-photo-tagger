@@ -68,7 +68,7 @@ keyword\0  compression_flag(1)  compression_method(1)  language_tag\0  translate
 | 字段 | 内容 | 示例 |
 |---|---|---|
 | `ai:model` | 模型 id | `my-vision-model` |
-| `ai:modelDisplay` | 模型展示名 | `DeepSeek V4.1 Flash` |
+| `ai:modelDisplay` | 模型展示名 | `Example Vision` |
 | `ai:taggedAt` | ISO 8601 时间 | `2026-12-05T15:00:03+08:00` |
 
 为什么要记模型和日期？因为模型会换、能力会变。半年后回头看，你得知道这批标签是哪个模型打的，才能决定要不要用新模型重跑。

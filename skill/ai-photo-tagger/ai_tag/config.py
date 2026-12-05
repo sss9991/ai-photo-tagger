@@ -170,6 +170,14 @@ class Config:
         self.batch_size = int(file_cfg.get("batch_size", 8))
         self.concurrency = int(file_cfg.get("concurrency", 2))
         self.output_dir = str(file_cfg.get("output_dir", "") or (_HERE / "output"))
+        # 上传前缩略图长边上限；None 表示不缩放（用原尺寸）。
+        # 可被命令行 --max-size 覆盖。
+        from .imageprep import DEFAULT_MAX_EDGE, normalize_max_edge
+        raw_edge = file_cfg.get("max_edge", DEFAULT_MAX_EDGE)
+        try:
+            self.max_edge = normalize_max_edge(raw_edge)
+        except ValueError:
+            self.max_edge = DEFAULT_MAX_EDGE
 
     def model(self, model_id: str) -> Dict[str, Any]:
         m = self.models.get(model_id)

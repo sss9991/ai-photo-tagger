@@ -136,9 +136,34 @@ python3 -m ai_tag.cli tag --model M --dir ~/Pictures --no-writeback
 
 # 用 AI 描述覆盖已有描述（默认只在描述为空时写）
 python3 -m ai_tag.cli tag --model M --dir ~/Pictures --overwrite-desc
+
+# 上传尺寸：默认缩到长边 1536，成本更低
+python3 -m ai_tag.cli tag --model M --dir ~/Pictures -r --max-size 1024
+
+# 原尺寸上传（不缩放）
+python3 -m ai_tag.cli tag --model M --dir ~/Pictures -r --max-size original
 ```
 
 完整参数见 [docs/cli-reference.md](docs/cli-reference.md)。
+
+### 成本控制：上传前压成缩略图
+
+视觉模型按像素计费。默认会把图片缩到**长边 1536** 再上传，12MP 的图
+像素数降到约 1/7，标签质量几乎无损。
+
+```bash
+# 先干跑，看清每张将上传多大
+python3 -m ai_tag.cli tag --model M --dir ~/Pictures -r --dry-run
+#   上传尺寸：缩略图，长边 ≤ 1536px
+#   - .../big.jpg  →  缩略图 1536×1152（源 4000×3000），10,897 字节
+#   - .../shot.ARW  →  RAW 解码 1536×1024（源 1600×1067），9,743 字节
+```
+
+**相机 RAW 也能直接打标**：程序会先从 ARW/NEF/CR2 里提取内嵌 JPEG 预览
+（零依赖），找不到再用 rawpy 解码。打标结果写同名 `.xmp` sidecar，
+**原文件一个字节都不改**。
+
+详见 [docs/upload-and-raw.md](docs/upload-and-raw.md)。
 
 ## 作为 AI Agent 的 Skill 使用
 
@@ -200,6 +225,7 @@ for r in task.results:
 ```
 ai_tag/
 ├── config.py    配置加载：文件 + 环境变量，多来源合并，敏感信息不硬编码
+├── imageprep.py 上传前处理：缩略图缩放、RAW 内嵌预览提取、透明通道铺底
 ├── models.py    模型客户端：OpenAI 兼容 /chat/completions，多模态 base64 输入
 ├── storage.py   NAS 访问：FileAccess 抽象 + SambaAccess（SMB2/3 + SMB1 自动降级）
 ├── tasks.py     批处理：任务状态机、并发、进度回调、结果汇总落盘
@@ -218,7 +244,16 @@ ai_tag/
 python3 -m unittest discover -s tests -v
 ```
 
-42 项单元测试，不需要真实 API key 或 NAS 凭据（模型与存储层都用 mock）。
+75 项单元测试，不需要真实 API key 或 NAS 凭据（模型与存储层都用 mock）。
+
+另有一个端到端验证脚本，起本地 mock 网关、解码服务端实际收到的图片并量尺寸：
+
+```bash
+python3 tools/verify_upload_size.py
+```
+
+它会验证三种上传模式（默认 1536 / 自定义 / 原尺寸）下服务端真实收到的像素，
+并检查 RAW 打标后落地的是同名 `.xmp` 而非缩略图。
 
 ## 已知限制
 

@@ -2,6 +2,55 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.1.0] - 2026-12-05
+
+新增上传前尺寸处理，支持相机 RAW 直接打标。
+
+### 新功能
+
+- **上传前压缩**：视觉模型按像素计费，默认把图片缩到长边 1536 再上传。
+  4000×3000（12MP）缩完约 1.8MP，像素数降到约 1/7，标签质量几乎无损。
+- **`--max-size` 选项**：三种模式——不传用配置值（1536）、`--max-size 1024`
+  自定义、`--max-size original` 原尺寸。`0` / `off` 与 `original` 等价。
+- **配置项 `max_edge`**：默认 1536，命令行可覆盖。
+- **RAW 直接打标**：ARW / NEF / CR2 / CR3 / DNG / RAF / ORF / RW2 等
+  无需预处理，程序自动生成上传内容，三级降级：
+  1. 提取文件内嵌的 JPEG 预览（零依赖，扫描 SOI/EOI 取最大那张）
+  2. `rawpy` 完整解码（可选依赖 `pip install rawpy`）
+  3. Pillow 直接打开（覆盖 DNG 等容器）
+- `--dry-run` 逐张打印源尺寸、目标尺寸与字节数，成本可见后再决定跑不跑。
+
+### 实现要点
+
+- 缩略图**只在内存中**生成，不落地、不写临时文件；回写目标是原文件
+- 原图长边已达标时**不重编码**，直接上传原字节，避免画质二次损失
+- PNG 透明区域转 JPEG 时铺白底，避免出现黑块
+- 缩放前按 EXIF Orientation 摆正，竖拍照片不会躺倒
+- RAW 的「原尺寸」语义是**不缩放**而非上传原始字节（模型不吃 ARW 容器）
+- `TagResult.upload_info` 记录实际上传内容，汇总 JSON 里可回溯
+
+### 修复
+
+- `cli.IMAGE_EXTS` 与 `xmp_tag.IMAGE_EXTS` 两处维护不一致，前者曾漏掉
+  `cr2` / `orf` / `rw2` 等格式，导致这些 RAW 在 `--dir` 扫描时根本找不到。
+  现统一复用单一来源，扫描格式从 11 种扩展到 23 种。
+
+### 测试
+
+- 新增 `MaxEdgeParseTest`、`ImagePrepTest`、`EmbeddedPreviewTest`、
+  `UploadSizeIntegrationTest` 四个测试类，共 19 个用例。
+- `tools/verify_upload_size.py`：起本地 mock 网关，解码服务端实际收到的
+  data URL 并量尺寸，验证三种模式的上传内容与 RAW sidecar 回写目标。
+- 测试总数 56 → 75。
+- 旧测试用 `b"\xff\xd8fake"` 假 JPEG 字节，上传链路现在要真正解码，
+  已改为用 Pillow 生成真实图片。
+
+### 文档
+
+- 新增 `docs/upload-and-raw.md`：上传尺寸、RAW 三级降级、回写目标对照表。
+- `docs/cli-reference.md` 增加 `--max-size` 章节与完整格式列表。
+- `docs/configuration.md` 增加 `max_edge` 字段与取值建议。
+
 ## [1.0.4] - 2026-12-05
 
 修复用户自定义模型打标时崩溃 `KeyError: 'id'`。

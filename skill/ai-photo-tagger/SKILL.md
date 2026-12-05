@@ -7,7 +7,7 @@ description_zh: "用视觉大模型批量给照片打标签，并把关键词、
 description_en: "Batch tag photos with vision LLMs and write the tags back into XMP metadata readable by Lightroom, Bridge and digiKam."
 category: "media"
 author: "Schumi"
-version: "1.0.4"
+version: "1.1.0"
 ---
 
 # AI 照片打标
@@ -193,6 +193,23 @@ python3 "$SKILL_DIR/scripts/ai_tag_cli.py" tag --model vision \
 | `--no-writeback` | 只打标不写 XMP（只出汇总 JSON） |
 | `--overwrite-desc` | 用 AI 描述覆盖已有描述（默认只在为空时写） |
 | `--model NAME` | 用哪个已配置的模型 |
+| `--max-size N` | 上传前缩略图长边上限，默认取配置（1536） |
+| `--max-size original` | 原尺寸上传，不缩放 |
+
+### 上传尺寸与成本
+
+图片默认会先缩到长边 1536 再送给模型——视觉模型按像素计费，12MP 的图
+缩完像素数降到约 1/7，标签质量几乎无变化。
+
+- 用户没提尺寸要求时**不要主动传 `--max-size`**，用默认值即可
+- 用户明确关心成本/速度时，可以建议 `--max-size 1024`
+- 用户要求原图精度（如识别细小文字）时才用 `--max-size original`
+
+### 相机 RAW
+
+ARW / NEF / CR2 等可以直接打标，程序会自动提取内嵌 JPEG 预览或解码。
+**结果写同名 `.xmp` sidecar，原文件不改**。不要向用户承诺「标签写进了 ARW 文件本身」，
+正确说法是「生成了与 ARW 同名的 .xmp 文件，Lightroom/Bridge 会自动读取」。
 
 ## 打标结果长什么样
 

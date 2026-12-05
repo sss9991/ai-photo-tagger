@@ -55,14 +55,18 @@ def missing_or_diff() -> list[str]:
     return bad
 
 
-def check_depth(base: Path, max_level: int = 2) -> list[str]:
-    """检查 base 下是否有超过 max_level 层的文件路径。"""
+def check_depth(base: Path, max_subdirs: int = 1) -> list[str]:
+    """检查 base 下是否有超过 max_subdirs 层子目录的文件。
+
+    平台口径：zip 根目录即「根目录」，只允许一级子目录，
+    即合法形态为 `文件` 或 `一级子目录/文件`。
+    """
     over: list[str] = []
     for p in base.rglob("*"):
         if p.is_file():
-            depth = len(p.relative_to(base).parts)
-            if depth > max_level:
-                over.append(f"{p.relative_to(base)}（{depth} 层）")
+            subdirs = len(p.relative_to(base).parts) - 1
+            if subdirs > max_subdirs:
+                over.append(f"{p.relative_to(base)}（{subdirs} 层子目录）")
     return over
 
 
@@ -96,20 +100,20 @@ def main() -> int:
         else:
             print(f"包内容一致，共 {len(INCLUDE)} 个文件。")
 
-        over = check_depth(skill_dir, 2)
+        over = check_depth(skill_dir, 1)
         if over:
-            print("发现超过两级目录（开放市场会拒收）：", file=sys.stderr)
+            print("发现超过一级子目录（开放市场会拒收）：", file=sys.stderr)
             for o in over:
                 print(f"  - {o}", file=sys.stderr)
             rc = 1
         else:
-            print("目录层级合规：最大 2 层。")
+            print("目录层级合规：最多 1 层子目录。")
         return rc
 
     sync()
-    over = check_depth(skill_dir, 2)
+    over = check_depth(skill_dir, 1)
     if over:
-        print("警告：仍存在超过两级的目录：", file=sys.stderr)
+        print("警告：仍存在超过一级的子目录：", file=sys.stderr)
         for o in over:
             print(f"  - {o}", file=sys.stderr)
         return 1

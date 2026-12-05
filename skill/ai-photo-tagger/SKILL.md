@@ -63,11 +63,14 @@ python3 -m pip install pillow
 python3 -m pip install smbprotocol pysmb
 ```
 
-装完先跑自检，确认依赖、配置、尺寸处理和回写目标都正常：
+装完先确认版本，再跑自检：
 
 ```bash
+python3 "$SKILL_DIR/scripts/ai_tag_cli.py" --version   # 应输出 ai_tag 1.1.1
 python3 "$SKILL_DIR/scripts/ai_tag_cli.py" doctor
 ```
+
+`doctor` 检查依赖、配置命中位置、模型密钥状态、尺寸处理三条路径与回写目标。
 
 > 缺依赖时 `tag` 会在扫描后立即停下并给出安装命令，不会对每张图各报一次错。
 > `No module named 'PIL'` 就是缺 `pillow`。

@@ -1181,5 +1181,33 @@ class DoctorTest(unittest.TestCase):
         self.assertIn("shot.xmp", out)
 
 
+class VersionTest(unittest.TestCase):
+    """版本号单一来源：pyproject 从 ai_tag.__version__ 读，不允许两处手改漂移。"""
+
+    def test_package_exposes_version(self):
+        import ai_tag
+        self.assertRegex(ai_tag.__version__, r"^\d+\.\d+\.\d+$")
+
+    def test_pyproject_matches_package_version(self):
+        try:
+            from setuptools.config.pyprojecttoml import read_configuration
+        except ImportError:                       # pragma: no cover
+            self.skipTest("setuptools 不可用")
+        import ai_tag
+        cfg = read_configuration(str(ROOT / "pyproject.toml"))
+        self.assertEqual(cfg["project"]["version"], ai_tag.__version__)
+
+    def test_cli_version_flag(self):
+        import contextlib
+        import io as _io
+        from ai_tag import cli
+        buf = _io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            with self.assertRaises(SystemExit) as ctx:
+                cli.main(["--version"])
+        self.assertEqual(ctx.exception.code, 0)
+        self.assertIn("ai_tag", buf.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

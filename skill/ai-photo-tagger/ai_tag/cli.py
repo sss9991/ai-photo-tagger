@@ -42,6 +42,7 @@ try:
     from . import storage as S
     from . import tasks as T
     from . import xmp_tag as X
+    from . import __version__ as AI_TAG_VERSION
 except ImportError:
     # 兜底：直接 python3 cli.py 运行时，把 cli.py 所在目录加入 sys.path，
     # 然后用「模块名」导入同目录下的兄弟模块（不依赖目录名叫 ai_tag）。
@@ -55,6 +56,11 @@ except ImportError:
     import storage as S
     import tasks as T
     import xmp_tag as X
+
+    try:
+        from __init__ import __version__ as AI_TAG_VERSION  # 兜底
+    except ImportError:                      # pragma: no cover
+        AI_TAG_VERSION = "unknown"
 
 # 扫描范围直接复用 xmp_tag 的格式定义，避免两处维护出现偏差
 # （此前 cli 里少写了 cr2/orf/rw2 等，导致这些 RAW 扫不到）
@@ -454,7 +460,7 @@ def cmd_doctor(args):
     blocked = 0
     line = "─" * 58
 
-    print("ai_tag doctor —— 环境自检")
+    print(f"ai_tag doctor —— 环境自检（v{AI_TAG_VERSION}）")
     print(line)
 
     print("运行环境")
@@ -571,6 +577,8 @@ def cmd_doctor(args):
 
 def build_parser():
     ap = argparse.ArgumentParser(prog="ai_tag", description="图片 AI 打标签")
+    ap.add_argument("-V", "--version", action="version",
+                    version=f"ai_tag {AI_TAG_VERSION}")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     m = sub.add_parser("models", help="列出已配置模型")

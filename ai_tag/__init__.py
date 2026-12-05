@@ -11,6 +11,8 @@ ai_tag —— 图片 AI 打标签服务。
 快速开始见 README.md。
 """
 
+__version__ = "1.1.1"
+
 from . import config, models, storage, tasks, writeback, xmp_tag  # noqa: F401
 from .config import Config, ConfigError, load  # noqa: F401
 from .models import ModelError, TagResult, client_for, list_models  # noqa: F401
@@ -21,6 +23,7 @@ from .tasks import (  # noqa: F401
 from .writeback import WritebackResult, apply_result, read_ai_meta  # noqa: F401
 
 __all__ = [
+    "__version__",
     "config", "models", "storage", "tasks", "writeback", "xmp_tag",
     "Config", "ConfigError", "load",
     "ModelError", "TagResult", "client_for", "list_models",

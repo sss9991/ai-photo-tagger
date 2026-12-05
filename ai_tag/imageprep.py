@@ -59,15 +59,20 @@ class Prepared:
         return self.origin in ("resized", "raw-preview", "raw-decoded")
 
     def describe(self) -> str:
+        # 尺寸取不到时（例如原尺寸直传且没装 Pillow）不要打印 0×0，
+        # 那看着像图片损坏，实际只是没解析像素尺寸。
+        dims = (f"{self.width}×{self.height}"
+                if self.width and self.height else "尺寸未解析")
         if self.origin == "original":
-            return f"原图 {self.width}×{self.height}"
+            return f"原图 {dims}"
         label = {
             "resized": "缩略图",
             "raw-preview": "RAW 内嵌预览",
             "raw-decoded": "RAW 解码",
         }.get(self.origin, self.origin)
-        src = f"（源 {self.src_width}×{self.src_height}）"
-        return f"{label} {self.width}×{self.height}{src}"
+        src = (f"（源 {self.src_width}×{self.src_height}）"
+               if self.src_width and self.src_height else "")
+        return f"{label} {dims}{src}"
 
 
 def normalize_max_edge(value) -> Optional[int]:
@@ -228,6 +233,19 @@ def _encode_jpeg(im) -> bytes:
 
 # ---------------------------------------------------------------- 主入口
 
+def _missing_pillow() -> "ImagePrepError":
+    """把裸 ImportError 翻译成用户能照做的一句话。
+
+    多 Python 环境（系统 python3 / Homebrew / pyenv）下，裸 pip3 常装到别的
+    解释器，所以把当前解释器路径直接写进提示里。
+    """
+    import sys as _sys
+    return ImagePrepError(
+        "缺少 Pillow，无法生成缩略图。安装："
+        f"{_sys.executable} -m pip install pillow"
+    )
+
+
 def prepare(path: Path, max_edge: Optional[int] = DEFAULT_MAX_EDGE) -> Prepared:
     """生成用于上传的图像数据。
 
@@ -240,8 +258,18 @@ def prepare(path: Path, max_edge: Optional[int] = DEFAULT_MAX_EDGE) -> Prepared:
         可能是原格式）。
 
     Raises:
-        ImagePrepError: 文件无法解码，或 RAW 既无内嵌预览又没装 rawpy。
+        ImagePrepError: 文件无法解码、缺 Pillow，或 RAW 既无内嵌预览又没装 rawpy。
     """
+    try:
+        return _prepare_impl(path, max_edge)
+    except ImportError:
+        # 各解码函数用的是惰性 import，Pillow 缺失时抛的是裸 ImportError。
+        # 这里统一收敛成 ImagePrepError，避免上游按「单张图失败」记一笔。
+        raise _missing_pillow() from None
+
+
+def _prepare_impl(path: Path, max_edge: Optional[int]) -> Prepared:
+    """prepare 的实际实现。参数与返回值同 prepare。"""
     path = Path(path)
     if not path.is_file():
         raise ImagePrepError(f"文件不存在：{path}")

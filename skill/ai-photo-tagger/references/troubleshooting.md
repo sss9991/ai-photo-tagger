@@ -2,16 +2,19 @@
 
 按现象定位，不要凭感觉改代码。
 
-## 先做这两件事
-
-任何异常，先跑这两条：
+## 第一步永远是自检
 
 ```bash
-# 1. 配置读到了吗
-python3 "$SKILL_DIR/scripts/ai_tag_cli.py" models
+python3 "$SKILL_DIR/scripts/ai_tag_cli.py" doctor
+```
 
-# 2. 配置从哪个文件读的
-AITAG_DEBUG_CONFIG=1 python3 "$SKILL_DIR/scripts/ai_tag_cli.py" models
+它一次输出环境、依赖、配置、模型、尺寸处理自检结论。有 ✗ 就先修那个，
+修完再往下查——跳过这步去猜，通常白忙。
+
+要看配置文件从哪读的：
+
+```bash
+python3 "$SKILL_DIR/scripts/ai_tag_cli.py" models -v
 ```
 
 `models` 输出里 `key=✓/✗` 直接反映密钥是否就位。全是 `✗` 就别往下查了，先解决 key。
@@ -24,6 +27,27 @@ AITAG_CONFIG 环境变量
   → ./ai_tag/config.json
   → ~/.ai_photo_tagger/config.json
 ```
+
+## 缺依赖
+
+### `No module named 'PIL'`
+
+缺 Pillow。v1.1.0 起上传前缩放需要它：
+
+```bash
+python3 -m pip install pillow
+```
+
+用 `python3 -m pip` 而不是裸 `pip3`——多解释器环境下裸 `pip3` 会装到别处。
+
+注意 `tag` 命令现在会在扫描后先做环境自检：缺依赖时**一次报清并退出**，
+不会再出现「9 张图各报一次 No module named 'PIL'」那种刷屏。
+
+### `No module named 'rawpy'`
+
+只在相机 RAW 提不出内嵌预览时才需要，属于可选依赖。想装：
+`python3 -m pip install rawpy`。不装也能处理多数 ARW/NEF/CR2——相机一般都在
+文件里嵌了一张大尺寸 JPEG 预览。
 
 ## 找不到 ai_tag 包
 

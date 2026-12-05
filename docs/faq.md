@@ -2,6 +2,30 @@
 
 ## 装依赖报错
 
+### `No module named 'PIL'`
+
+缺 Pillow。v1.1.0 起上传前要把图片压成缩略图（控制 token 成本），这一步依赖 Pillow：
+
+```bash
+python3 -m pip install pillow
+```
+
+**不要用裸 `pip3 install`**。机器上同时有系统 python3、Homebrew python、pyenv 时，
+裸 `pip3` 经常装到另一个解释器，然后继续报同样的错。用 `python3 -m pip` 才能保证
+装到正在运行的这个解释器里。
+
+不确定装没装上，跑一次自检：
+
+```bash
+python3 -m ai_tag.cli doctor
+```
+
+`依赖` 那一段会显示 `pillow ✓ 版本号`，`功能自检` 会现场生成一张缩略图验证真能用。
+
+> 为什么以前不用装：v1.0.x 是原样上传图片字节、完全不碰像素；v1.1.0 为了省 token
+> 加了缩放，于是 Pillow 变成必需。原尺寸模式（`--max-size original`）且不含 RAW 时，
+> 仍然可以不装 Pillow。
+
 ### `No module named 'ai_tag'`
 
 在**仓库根目录**运行（即包含 `ai_tag/` 目录的那一层）：

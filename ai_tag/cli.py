@@ -38,6 +38,7 @@ try:
     from . import config as C
     from . import imageprep as I
     from . import models as M
+    from . import preflight as P
     from . import storage as S
     from . import tasks as T
     from . import xmp_tag as X
@@ -50,6 +51,7 @@ except ImportError:
     import config as C
     import imageprep as I
     import models as M
+    import preflight as P
     import storage as S
     import tasks as T
     import xmp_tag as X
@@ -365,6 +367,22 @@ def cmd_tag(args):
             print("提示：如果图片都在子目录里，加上 --recursive 递归扫描", file=sys.stderr)
         return 2
 
+    # 环境自检放在最前面。缺依赖属于「环境问题」，不是「这张图识别失败」，
+    # 不该让 N 张图各报一次同样的 ImportError。
+    has_raw = any(i.local and Path(i.local).suffix.lower() in X.RAW_EXTS
+                  for i in images)
+    # RAW 一定要解码成 JPEG，所以有 RAW 就等于需要 Pillow，
+    # 与是否原尺寸无关——原尺寸对 RAW 只表示「不缩放」。
+    issues = P.check_imaging(needs_pillow=(max_edge is not None) or has_raw,
+                             has_raw=has_raw)
+    if P.blocking(issues):
+        print(f"找到 {len(images)} 张待打标，但环境缺少必需依赖，未开始处理：",
+              file=sys.stderr)
+        P.report(issues)
+        return 2
+    if issues:
+        P.report(issues)
+
     print(f"共 {len(images)} 张待打标，模型 {args.model}")
     print(f"上传尺寸：{size_desc}")
     if args.dry_run:
@@ -419,6 +437,138 @@ def cmd_tag(args):
     return 0 if not task.failures else 1
 
 
+def _module_version(name: str) -> Optional[str]:
+    """返回模块版本；未安装返回 None。"""
+    try:
+        mod = __import__(name)
+    except ImportError:
+        return None
+    return getattr(mod, "__version__", "已安装")
+
+
+def cmd_doctor(args):
+    """一次性回答「为什么跑不起来」。"""
+    import platform
+    import tempfile
+
+    blocked = 0
+    line = "─" * 58
+
+    print("ai_tag doctor —— 环境自检")
+    print(line)
+
+    print("运行环境")
+    print(f"  Python      {platform.python_version()}  ({sys.executable})")
+    print(f"  平台        {platform.system()} {platform.release()} · {platform.machine()}")
+    print()
+
+    print("依赖")
+    rows = [
+        ("pillow", "必需", "PIL"),
+        ("rawpy", "可选", "rawpy"),
+        ("smbprotocol", "NAS", "smbprotocol"),
+        ("pysmb", "NAS", "smb"),
+    ]
+    pillow_ver = None
+    for label, kind, mod in rows:
+        ver = _module_version(mod)
+        if label == "pillow":
+            pillow_ver = ver
+        mark = f"✓ {ver}" if ver else "✗ 未安装"
+        print(f"  {label:<12} {kind:<4} {mark}")
+        if label == "pillow" and not ver:
+            blocked += 1
+    print()
+
+    print("配置")
+    path = C.config_path()
+    print(f"  生效文件    {path if path else '（未找到，使用内置示例）'}")
+    print("  候选位置")
+    for cand in C._config_candidates():
+        flag = "← 使用中" if path is not None and cand == path else ""
+        print(f"    {'[有]' if cand.is_file() else '[无]'} {cand} {flag}")
+    try:
+        cfg = C.load()
+    except C.ConfigError as exc:      # pragma: no cover - load 很少抛
+        print(f"  ✗ 加载失败：{exc}")
+        cfg = None
+    print()
+
+    if cfg is not None:
+        print("模型")
+        for m in M.list_models(cfg):
+            key = "✓" if m["has_key"] else "✗"
+            print(f"  {m['id']:<16} key={key}  endpoint={m['endpoint'] or '(未配置)'}")
+            print(f"  {'':<16} model={m.get('model') or '(未配置)'}")
+        print()
+        print("尺寸策略")
+        print(f"  默认长边    {'原尺寸' if cfg.max_edge is None else f'{cfg.max_edge}px'}")
+        print()
+
+    print("功能自检")
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td)
+        big = d / "big.jpg"
+        arw = d / "shot.ARW"
+
+        if pillow_ver is None:
+            print("  跳过：未安装 pillow，无法生成测试图")
+        else:
+            import io as _io
+            from PIL import Image as _Im
+
+            _Im.new("RGB", (4000, 3000), (90, 120, 150)).save(big, quality=92)
+
+            try:
+                p = I.prepare(big, I.DEFAULT_MAX_EDGE)
+                ok = max(p.width, p.height) == I.DEFAULT_MAX_EDGE
+                print(f"  缩略图      {'✓' if ok else '✗'} "
+                      f"4000×3000 → {p.width}×{p.height}，{len(p.data):,} 字节")
+                blocked += 0 if ok else 1
+            except Exception as exc:
+                print(f"  缩略图      ✗ {exc}")
+                blocked += 1
+
+            try:
+                p = I.prepare(big, None)
+                ok = (p.width, p.height) == (4000, 3000) and p.origin == "original"
+                print(f"  原尺寸      {'✓' if ok else '✗'} "
+                      f"{p.width}×{p.height}（origin={p.origin}）")
+                blocked += 0 if ok else 1
+            except Exception as exc:
+                print(f"  原尺寸      ✗ {exc}")
+                blocked += 1
+
+            # RAW 预览提取：造一个 TIFF 头 + 内嵌 JPEG 的容器，等价于相机文件布局
+            try:
+                buf = _io.BytesIO()
+                _Im.new("RGB", (1600, 1067), (40, 70, 100)).save(buf, format="JPEG")
+                arw.write_bytes(b"II*\x00" + b"\x00" * 64
+                                + b"\x00" * 32 + buf.getvalue() + b"\x00" * 32)
+                p = I.prepare(arw, I.DEFAULT_MAX_EDGE)
+                ok = max(p.width, p.height) == I.DEFAULT_MAX_EDGE and p.origin.startswith("raw")
+                print(f"  RAW 解码    {'✓' if ok else '✗'} "
+                      f"1600×1067 → {p.width}×{p.height}（origin={p.origin}）")
+                blocked += 0 if ok else 1
+            except Exception as exc:
+                print(f"  RAW 解码    ✗ {exc}")
+                blocked += 1
+
+        print("  回写目标")
+        for f in (big, arw):
+            targets = X.metadata_targets(f)
+            names = "、".join(t.name for t in targets) or "(无)"
+            print(f"    {f.name:<10} → {names}")
+
+    print()
+    print(line)
+    if blocked:
+        print(f"结论：{blocked} 项不通过，按上面的提示修好再跑。")
+        return 1
+    print("结论：环境可用，可以打标。")
+    return 0
+
+
 def build_parser():
     ap = argparse.ArgumentParser(prog="ai_tag", description="图片 AI 打标签")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -453,6 +603,9 @@ def build_parser():
     t.add_argument("--overwrite-desc", action="store_true",
                    help="用 AI 描述覆盖已有描述（默认只在空时写）")
     t.set_defaults(func=cmd_tag)
+
+    doc = sub.add_parser("doctor", help="环境自检：依赖 / 配置 / 尺寸处理 / 回写目标")
+    doc.set_defaults(func=cmd_doctor)
 
     return ap
 

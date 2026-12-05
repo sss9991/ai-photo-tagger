@@ -32,7 +32,7 @@
 - **NAS 写入原子化**：先写临时文件再原子替换，断网不会损坏原图
 - **递归扫描**：一条命令扫完整棵目录树，自动跳过 `@eaDir`、`#recycle` 等系统垃圾目录
 - **实时进度**：总数 / 百分比 / 已完成 / 成功 / 失败 / 剩余 / 预计剩余，同一行刷新
-- **零强依赖**：核心只用 `requests`；SMB 支持是可选的
+- **依赖极简**：核心只需 `pillow`（上传前缩放）；SMB 支持是可选的，HTTP 走标准库
 
 ## 安装
 
@@ -40,11 +40,14 @@
 git clone https://github.com/<你的用户名>/ai-photo-tagger.git
 cd ai-photo-tagger
 
-# 核心（给本地照片打标签够用）
-pip install requests
+# 核心（给本地照片打标签够用）：上传前缩放依赖 Pillow
+python3 -m pip install pillow
 
 # 如果要直连 NAS，再装 SMB 支持
-pip install smbprotocol pysmb
+python3 -m pip install smbprotocol pysmb
+
+# 可选：相机 RAW 找不到内嵌预览时的完整解码兜底
+python3 -m pip install rawpy
 ```
 
 或用 pip 装：

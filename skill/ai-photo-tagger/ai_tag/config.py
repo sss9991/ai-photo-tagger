@@ -100,7 +100,16 @@ def _config_candidates() -> List[Path]:
         out.append(Path.home() / ".ai_photo_tagger" / "config.json")
     except (OSError, RuntimeError):
         pass
-    return out
+    # 去重：在仓库根目录直接运行时，第 2 条与第 4 条会指向同一个文件；
+    # 不去重会让 `models -v` 里出现两行一样的路径，看着像配置分裂。
+    seen, uniq = set(), []
+    for p in out:
+        key = os.path.normpath(str(p))
+        if key in seen:
+            continue
+        seen.add(key)
+        uniq.append(p)
+    return uniq
 
 
 def config_path() -> Optional[Path]:

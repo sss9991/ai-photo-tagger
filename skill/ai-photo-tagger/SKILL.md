@@ -7,7 +7,7 @@ description_zh: "用视觉大模型批量给照片打标签，并把关键词、
 description_en: "Batch tag photos with vision LLMs and write the tags back into XMP metadata readable by Lightroom, Bridge and digiKam."
 category: "media"
 author: "Schumi"
-version: "1.1.0"
+version: "1.1.1"
 ---
 
 # AI 照片打标
@@ -55,12 +55,22 @@ export AITAG_NAS_PASSWORD="..."
 # 定位本 skill 的脚本目录（安装后通常在 ~/.claude/skills/ai-photo-tagger/）
 SKILL_DIR=~/.claude/skills/ai-photo-tagger
 
-# 唯一必需依赖
-pip install requests
+# 唯一必需依赖：上传前缩放图片（v1.1.0 起必需）
+# 装到「当前这个 python3」里，多环境时用 python3 -m pip 更稳
+python3 -m pip install pillow
 
 # 如果要直连 NAS，再加 SMB 支持
-pip install smbprotocol pysmb
+python3 -m pip install smbprotocol pysmb
 ```
+
+装完先跑自检，确认依赖、配置、尺寸处理和回写目标都正常：
+
+```bash
+python3 "$SKILL_DIR/scripts/ai_tag_cli.py" doctor
+```
+
+> 缺依赖时 `tag` 会在扫描后立即停下并给出安装命令，不会对每张图各报一次错。
+> `No module named 'PIL'` 就是缺 `pillow`。
 
 脚本入口 `scripts/ai_tag_cli.py` 会自动定位 `ai_tag` 包，查找顺序：
 

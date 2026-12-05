@@ -28,6 +28,7 @@ try:
     from ai_tag import config as C        # noqa: E402
     from ai_tag import imageprep as P     # noqa: E402
     from ai_tag import models as M        # noqa: E402
+    from ai_tag import preflight as PF    # noqa: E402
     from ai_tag import storage as S       # noqa: E402
     from ai_tag import tasks as T         # noqa: E402
     from ai_tag import writeback as WB    # noqa: E402
@@ -36,6 +37,7 @@ except ImportError:
     import config as C                    # noqa: E402
     import imageprep as P                 # noqa: E402
     import models as M                    # noqa: E402
+    import preflight as PF                # noqa: E402
     import storage as S                   # noqa: E402
     import tasks as T                     # noqa: E402
     import writeback as WB                # noqa: E402
@@ -1087,6 +1089,96 @@ class ConfigPathTest(unittest.TestCase):
                     mock.patch.object(Path, "home", return_value=fake_home):
                 C.reset()
                 self.assertEqual(C.config_path(), inner)
+
+
+class PreflightTest(unittest.TestCase):
+    """环境自检：缺依赖必须一次说清，而不是每张图各失败一次。"""
+
+    def test_pillow_present_has_no_blocking_issue(self):
+        issues = PF.check_imaging(needs_pillow=True, has_raw=False)
+        self.assertEqual(PF.blocking(issues), [])
+
+    def test_missing_pillow_blocks_with_install_hint(self):
+        with mock.patch.object(PF, "pillow_available", return_value=False):
+            issues = PF.check_imaging(needs_pillow=True)
+        blocks = PF.blocking(issues)
+        self.assertEqual(len(blocks), 1)
+        self.assertIn("Pillow", blocks[0].title)
+        self.assertIn("pip install pillow", blocks[0].fix)
+
+    def test_missing_pillow_harmless_for_byte_passthrough(self):
+        # 原尺寸 + 非 RAW 走字节直传，不碰像素，缺 Pillow 也能跑
+        with mock.patch.object(PF, "pillow_available", return_value=False):
+            self.assertEqual(PF.check_imaging(needs_pillow=False, has_raw=False), [])
+
+    def test_raw_without_rawpy_is_warning_not_error(self):
+        with mock.patch.object(PF, "rawpy_available", return_value=False):
+            issues = PF.check_imaging(needs_pillow=True, has_raw=True)
+        self.assertEqual(PF.blocking(issues), [])
+        self.assertTrue(any("rawpy" in i.fix for i in issues))
+
+    def test_reason_says_raw_when_raw_present(self):
+        # 有 RAW 时阻断原因一定是解码，不该说成「缩略图」
+        with mock.patch.object(PF, "pillow_available", return_value=False):
+            detail = PF.blocking(PF.check_imaging(needs_pillow=True, has_raw=True))[0].detail
+        self.assertIn("RAW", detail)
+
+    def test_render_includes_fix_block(self):
+        text = PF.render([PF.Issue(PF.LEVEL_ERROR, "标题", "详情", "pip3 install x")])
+        self.assertIn("✗ 标题", text)
+        self.assertIn("修复：", text)
+        self.assertIn("pip3 install x", text)
+
+
+class MissingPillowMessageTest(unittest.TestCase):
+    """Pillow 缺失时 prepare 应抛 ImagePrepError，而不是裸 ImportError。"""
+
+    def test_prepare_raises_actionable_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            img = Path(d) / "a.jpg"
+            from PIL import Image
+            Image.new("RGB", (100, 80)).save(img)
+            # sys.modules 里放 None 会让 `from PIL import Image` 抛 ImportError
+            with mock.patch.dict(sys.modules, {"PIL": None}):
+                with self.assertRaises(P.ImagePrepError) as ctx:
+                    P.prepare(img, 1536)
+            self.assertIn("pip install pillow", str(ctx.exception))
+
+    def test_describe_hides_unknown_dimensions(self):
+        p = P.Prepared(data=b"x", mime="image/jpeg", width=0, height=0,
+                       origin="original")
+        self.assertNotIn("0×0", p.describe())
+        self.assertIn("尺寸未解析", p.describe())
+
+
+class ConfigCandidateDedupTest(unittest.TestCase):
+    def test_candidates_have_no_duplicates(self):
+        keys = [os.path.normpath(str(p)) for p in C._config_candidates()]
+        self.assertEqual(len(keys), len(set(keys)))
+
+
+class DoctorTest(unittest.TestCase):
+    def test_doctor_reports_all_sections(self):
+        import io as _io
+        from contextlib import redirect_stdout
+        from ai_tag import cli
+
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Path(d) / "config.json"
+            cfg.write_text(json.dumps({"models": {
+                "m": {"endpoint": "https://x.example.com/v1", "model": "m",
+                      "api_key": "k"}}}), encoding="utf-8")
+            buf = _io.StringIO()
+            with mock.patch.dict(os.environ, {"AITAG_CONFIG": str(cfg)}):
+                with redirect_stdout(buf):
+                    code = cli.main(["doctor"])
+        out = buf.getvalue()
+        self.assertEqual(code, 0)
+        for kw in ("运行环境", "依赖", "配置", "模型", "功能自检", "缩略图",
+                   "原尺寸", "回写目标", "结论"):
+            self.assertIn(kw, out)
+        # RAW 回写目标是同名 sidecar，不是 ARW 本身
+        self.assertIn("shot.xmp", out)
 
 
 if __name__ == "__main__":

@@ -30,6 +30,10 @@ DST = ROOT / "skill" / "ai-photo-tagger" / "ai_tag"
 # 额外要带上的非 .py 文件
 EXTRA = ["config.example.json", "requirements.txt"]
 
+# 仓库 docs/ 中需要同时放进 Skill references/ 的文档。
+# 早期只在 docs 里写文档、Skill 包里引用了不存在的文件，这里显式管理。
+REFERENCE_DOCS = ["dedup-and-state.md"]
+
 # 绝不随包分发：用户私有配置
 EXCLUDE = {"config.json"}
 
@@ -42,6 +46,26 @@ def expected_files() -> list[str]:
         if (SRC / name).is_file() and name not in names:
             names.append(name)
     return [n for n in names if n not in EXCLUDE]
+
+
+def ref_src(name: str) -> Path:
+    return ROOT / "docs" / name
+
+
+def ref_dst(name: str) -> Path:
+    return ROOT / "skill" / "ai-photo-tagger" / "references" / name
+
+
+def missing_refs() -> list[str]:
+    """references 文档是否缺失或内容不同。"""
+    bad = []
+    for name in REFERENCE_DOCS:
+        s, d = ref_src(name), ref_dst(name)
+        if not s.is_file():
+            bad.append(f"references/{name}（docs 源缺失）")
+        elif not d.is_file() or not filecmp.cmp(s, d, shallow=False):
+            bad.append(f"references/{name}（目标缺失或内容不同）")
+    return bad
 
 
 def missing_or_diff() -> list[str]:
@@ -88,7 +112,11 @@ def sync() -> None:
         shutil.copy2(SRC / name, DST / name)
     for name in extras_in_dst():
         (DST / name).unlink()
-    print(f"已同步 {len(names)} 个文件 → {DST.relative_to(ROOT)}")
+    for name in REFERENCE_DOCS:
+        ref_dst(name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ref_src(name), ref_dst(name))
+    print(f"已同步 {len(names)} 个文件 → {DST.relative_to(ROOT)}"
+          f"，{len(REFERENCE_DOCS)} 份参考文档 → references/")
 
 
 def main() -> int:
@@ -101,7 +129,7 @@ def main() -> int:
 
     if args.check:
         rc = 0
-        bad = missing_or_diff()
+        bad = missing_or_diff() + missing_refs()
         if bad:
             print("Skill 目录与 ai_tag 不一致：", file=sys.stderr)
             for b in bad:

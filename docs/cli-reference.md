@@ -17,6 +17,8 @@ python3 ai_tag/cli.py <子命令> [参数]     # 直接运行文件也可以
 | `nas-test` | 测试 NAS 连通与读写 |
 | `tag` | 批量打标签 |
 | `doctor` | 环境自检：依赖 / 配置 / 尺寸处理 / 回写目标 |
+| `status` | 查看打标覆盖情况与索引状态分布 |
+| `reindex` | 索引丢失后从 XMP 重建（不改图片） |
 
 ---
 
@@ -47,6 +49,46 @@ python3 -m ai_tag.cli doctor
 > 多 Python 环境（系统 python3 / Homebrew / pyenv）下 `pip install pillow` 常装到
 > 另一个解释器。`doctor` 会打印当前解释器的绝对路径，缺依赖时的修复命令也用的是
 > 这个路径，照抄即可。
+
+---
+
+## `status`
+
+查看打标覆盖情况。不带 `--dir` 时只显示整个索引的状态分布：
+
+```bash
+python3 -m ai_tag.cli status
+python3 -m ai_tag.cli status --dir ~/Pictures -r
+```
+
+输出示例：
+
+```
+索引位置：/root/.ai_photo_tagger/index.sqlite3
+
+扫描本地目录 /Users/me/Pictures（递归）
+共 5 张候选：待打标 3 张，跳过 2 张；归并重复副本 1 张
+  跳过  /Users/me/Pictures/a.jpg → 已打标（XMP，2026-12-07T10:00:00）
+  跳过  /Users/me/Pictures/a_copy.jpg → 与 a.jpg 内容相同，归并去重
+
+索引状态分布
+  tagged               1 张
+  untagged             2 张
+```
+
+---
+
+## `reindex`
+
+索引丢失、损坏或换机器后，**从图片 XMP 重建索引缓存**。只写本地 SQLite，
+不会改动任何图片：
+
+```bash
+python3 -m ai_tag.cli reindex --dir ~/Pictures -r
+```
+
+重建后可用 `status` 复核。如果图片没有 XMP（例如在外机打过标但没同步元数据），
+重建不会凭空产生 tagged 状态——这正是「XMP 是事实源」的取舍。
 
 ---
 
@@ -109,6 +151,7 @@ python3 -m ai_tag.cli tag --model M --dir ~/Pictures --recursive
 |---|---|
 | `-r`, `--recursive` | 递归扫描所有子目录。不加时只处理指定目录这一层 |
 | `--include-raw` | 把相机源文件（RAW）也纳入打标范围；默认只扫 JPG/JPEG，源文件一律跳过 |
+| `--include-tagged` | 把已打标的图片也纳入（默认自动排除）；用于修正标签或换模型重打 |
 | `--dry-run` | 只列出将要处理的文件，不调模型、不写 XMP |
 | `--no-writeback` | 只打标签生成汇总 JSON，不回写照片 |
 | `--overwrite-desc` | 用 AI 描述覆盖已有描述（默认只在描述为空时写） |
@@ -146,6 +189,41 @@ python3 -m ai_tag.cli tag --model M --dir ~/Pictures -r --include-raw
 python3 -m ai_tag.cli tag --model M --dir ~/Pictures -r --dry-run
 python3 -m ai_tag.cli tag --model M --dir ~/Pictures -r --include-raw --dry-run
 ```
+
+### 自动排除已打标图片（去重）
+
+`tag` 在扫描后会先过滤一遍：**已打标的图片默认不进入批次**，内容完全相同的副本
+只保留一个代表。这样后续批次或重新选择时不会重复调用模型。
+
+判定顺序：
+
+1. 算 `media_id`——剥离 XMP 段之后的内容 SHA-256，对回写稳定（JPEG 去 APP1、PNG 去 iTXt，RAW 直接哈希原文件）
+2. 读图片里的 XMP——有 `ai/` 前缀标签**且**有 `ai:taggedAt` 才算已打标
+3. 查本地 SQLite 索引——XMP 与索引冲突时**以 XMP 为准**并反向修正索引
+4. 同一 `media_id` 的多个文件归并，保留一个代表，其余标为别名
+
+```bash
+# 默认：跳过已打标图片和重复副本
+python3 -m ai_tag.cli tag --model M --dir ~/Pictures -r --dry-run
+
+# 需要修正标签或换模型重打
+python3 -m ai_tag.cli tag --model M --dir ~/Pictures -r --include-tagged --dry-run
+```
+
+`--dry-run` 会打印跳过数量与原因，不联网、不花钱：
+
+```
+共 5 张候选：待打标 3 张，跳过 2 张；归并重复副本 1 张
+    跳过 1 张：已打标
+    跳过 1 张：重复副本
+    需要重打时加 --include-tagged
+```
+
+**注意**：回写会改文件字节，所以不能用整文件哈希判断 ID；路径在移动、改名、
+本地与 NAS 之间也不可靠。`media_id` 同时解决这两点。
+**NAS 远程图片**本地不可读，按索引里的路径判定；索引丢失时需重新下载才能从 XMP 恢复。
+
+详细维护流程见 [dedup-and-state.md](dedup-and-state.md)。
 
 ### 上传尺寸（`--max-size`）
 

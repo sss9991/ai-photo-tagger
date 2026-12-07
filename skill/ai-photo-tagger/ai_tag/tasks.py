@@ -25,11 +25,13 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 
 try:
     from . import config as C
+    from . import dedup as D
     from . import models as M
     from . import storage as S
     from . import writeback as W
 except ImportError:
     import config as C  # type: ignore
+    import dedup as D  # type: ignore
     import models as M  # type: ignore
     import storage as S  # type: ignore
     import writeback as W  # type: ignore
@@ -123,7 +125,8 @@ def run_task(task: Task, *, progress_cb: Optional[Callable[[Dict[str, Any]], Non
              writeback: bool = True,
              overwrite_desc: bool = False,
              max_edge: Any = _UNSET,
-             access: Optional[S.FileAccess] = None) -> Task:
+             access: Optional[S.FileAccess] = None,
+             index: Optional[D.Index] = None) -> Task:
     """同步执行任务。progress_cb 每完成一张回调一次进度。
 
     writeback=True（默认）时，每张图打标后回写 XMP；回写失败只记录在该结果
@@ -134,6 +137,10 @@ def run_task(task: Task, *, progress_cb: Optional[Callable[[Dict[str, Any]], Non
 
     access：可传入一个已打开的 NAS 访问对象复用连接（避免调用方先列目录、
     再重新建立一次 SMB 连接）。传入时**由调用方负责关闭**，本函数不关它。
+
+    index：可选的去重状态索引。传入时，每张成功回写 XMP 的图片会被标记为
+    tagged，失败的记录为 failed；这样后续批次能自动排除已打标图片。
+    XMP 始终是事实源，索引只是缓存，调用方负责关闭它。
     """
     cfg = cfg or C.load()
     if max_edge is _UNSET:
@@ -176,6 +183,31 @@ def run_task(task: Task, *, progress_cb: Optional[Callable[[Dict[str, Any]], Non
                         rec["writeback"] = "error"
                         rec["writeback_error"] = str(exc)
                 task.results.append(rec)
+
+                # 同步去重索引：只有 XMP 回写成功才记为 tagged，
+                # 否则下次仍应选中重试。回写失败但推理成功的场景不重复扣费，
+                # 因为标签结果已留在 rec 里（第二期会加入结果缓存）。
+                if index is not None:
+                    origin = Path(img.local) if img.local else Path(img.remote or "")
+                    if str(origin):
+                        try:
+                            from_local = bool(img.local)
+                            mid = (D.media_id_of(origin) if from_local
+                                   else D.remote_key(origin))
+                            ai = (D.read_ai_status(origin) if from_local
+                                  else D.AiStatus(False, "", ""))
+                            if rec.get("writeback") == "ok":
+                                index.mark_tagged(
+                                    mid, origin, tagged_at=ai.tagged_at,
+                                    model=ai.model or str(result.model_id or ""),
+                                    batch_id=task.id)
+                            else:
+                                index.mark_failed(
+                                    mid, origin,
+                                    rec.get("writeback_error") or "回写失败",
+                                    batch_id=task.id)
+                        except OSError:
+                            pass
             except Exception as exc:  # noqa: BLE001
                 task.failures.append({
                     "index": i,
@@ -183,6 +215,15 @@ def run_task(task: Task, *, progress_cb: Optional[Callable[[Dict[str, Any]], Non
                     "remote": img.remote,
                     "error": str(exc),
                 })
+                if index is not None:
+                    origin = Path(img.local) if img.local else Path(img.remote or "")
+                    if str(origin):
+                        try:
+                            mid = (D.media_id_of(origin) if img.local
+                                   else D.remote_key(origin))
+                            index.mark_failed(mid, origin, str(exc), batch_id=task.id)
+                        except OSError:
+                            pass
             task.done_count += 1
             task.phase = "done"
             if progress_cb:

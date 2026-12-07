@@ -65,7 +65,8 @@ python3 -m ai_tag.cli models --verbose
   "batch_size": 8,
   "concurrency": 1,
   "max_edge": 1536,
-  "output_dir": "output"
+  "output_dir": "output",
+  "index_db": ""
 }
 ```
 
@@ -103,6 +104,7 @@ python3 -m ai_tag.cli models --verbose
 | `concurrency` | 1 | 并发数，调高前确认网关不限流 |
 | `max_edge` | `1536` | 上传前缩略图长边上限（像素）。设 `0` 或 `null` 表示原尺寸 |
 | `output_dir` | `output` | 结果汇总 JSON 与临时文件目录 |
+| `index_db` | `""` | 去重状态索引位置。留空用 `~/.ai_photo_tagger/index.sqlite3`；环境变量 `AITAG_INDEX_DB` 优先 |
 
 ### max_edge 怎么选
 
@@ -117,6 +119,14 @@ python3 -m ai_tag.cli models --verbose
 
 命令行 `--max-size` 覆盖此值。
 
+### index_db 怎么选
+
+索引只是 XMP 的本地缓存，丢失不会导致重复打标判定出错（程序会逐张读 XMP）。
+默认位置适合单机单用户；如果多个脚本用不同解释器或不同用户跑，可以显式指定一个
+大家都能写的位置。索引目录只读时程序会自动降级，不影响打标，只是少了缓存加速。
+
+详见 [dedup-and-state.md](dedup-and-state.md)。
+
 ## 环境变量
 
 | 变量 | 作用 |
@@ -128,6 +138,7 @@ python3 -m ai_tag.cli models --verbose
 | `AITAG_NAS_USER` | NAS 账号 |
 | `AITAG_NAS_PASSWORD` | NAS 密码 |
 | `AITAG_NAS_SHARE` | NAS 共享名 |
+| `AITAG_INDEX_DB` | 去重状态索引文件路径，覆盖 `index_db` |
 
 `<模型名>` 的转换规则：**转大写，非字母数字替换成下划线**。
 

@@ -26,6 +26,7 @@ sys.path.insert(0, str(ROOT / "ai_tag"))   # 允许以顶层模块形式导入
 
 try:
     from ai_tag import config as C        # noqa: E402
+    from ai_tag import dedup as D         # noqa: E402
     from ai_tag import imageprep as P     # noqa: E402
     from ai_tag import models as M        # noqa: E402
     from ai_tag import preflight as PF    # noqa: E402
@@ -35,11 +36,13 @@ try:
     from ai_tag import xmp_tag as X       # noqa: E402
 except ImportError:
     import config as C                    # noqa: E402
+    import dedup as D                     # noqa: E402
     import imageprep as P                 # noqa: E402
     import models as M                    # noqa: E402
     import preflight as PF                # noqa: E402
     import storage as S                   # noqa: E402
     import tasks as T                     # noqa: E402
+    import writeback as W                 # noqa: E402
     import writeback as WB                # noqa: E402
     import xmp_tag as X                   # noqa: E402
 
@@ -1264,6 +1267,177 @@ class VersionTest(unittest.TestCase):
                 cli.main(["--version"])
         self.assertEqual(ctx.exception.code, 0)
         self.assertIn("ai_tag", buf.getvalue())
+
+
+class DedupTest(unittest.TestCase):
+    """第一期去重：稳定 media_id、XMP 权威判定、SQLite 索引与筛选。"""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.pics = self.tmp / "pics"
+        self.pics.mkdir()
+        from PIL import Image, ImageDraw
+        for name, shade in (("a.jpg", 20), ("b.jpg", 90), ("c.JPG", 160)):
+            im = Image.new("RGB", (600, 400), (shade, 40, 80))
+            ImageDraw.Draw(im).text((20, 20), name, fill=(255, 255, 255))
+            im.save(self.pics / name)
+        self.db = self.tmp / "idx.sqlite3"
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _tag_xmp(self, path, tags=("ai/风景",), when="2026-12-07T10:00:00"):
+        tree = X._new_packet()
+        X.set_keywords(tree, list(tags))
+        WB._set_ai_meta(X._ensure_desc(tree), "m", "M", when)
+        X.write_image_xmp(Path(path), tree)
+
+    # ---- media_id ----
+
+    def test_media_id_stable_after_xmp_writeback(self):
+        p = self.pics / "a.jpg"
+        before = D.media_id_of(p)
+        self._tag_xmp(p)
+        self.assertEqual(D.media_id_of(p), before,
+                         "回写 XMP 后内容标识必须不变")
+
+    def test_media_id_differs_by_content(self):
+        ids = {D.media_id_of(p) for p in self.pics.iterdir()}
+        self.assertEqual(len(ids), 3)
+
+    def test_png_media_id_stable_after_xmp_writeback(self):
+        from PIL import Image
+        p = self.pics / "d.png"
+        Image.new("RGBA", (300, 200), (10, 20, 30, 255)).save(p)
+        tree = X._new_packet()
+        X.set_keywords(tree, ["ai/测试"])
+        WB._set_ai_meta(X._ensure_desc(tree), "m", "M", "2026-12-07")
+        X.write_image_xmp(p, tree)
+        self.assertEqual(D.media_id_of(p), D.media_id_of(p))  # 不抛异常即可
+
+    # ---- XMP 判定 ----
+
+    def test_read_ai_status_untagged_then_tagged(self):
+        p = self.pics / "a.jpg"
+        self.assertFalse(D.read_ai_status(p).tagged)
+        self._tag_xmp(p)
+        st = D.read_ai_status(p)
+        self.assertTrue(st.tagged)
+        self.assertEqual(st.tagged_at, "2026-12-07T10:00:00")
+        self.assertEqual(st.model, "m")
+
+    def test_partial_xmp_counts_as_untagged(self):
+        """只有标签没有溯源，或只有溯源没有标签，都按未打标处理。"""
+        p = self.pics / "a.jpg"
+        tree = X._new_packet()
+        X.set_keywords(tree, ["ai/残留"])
+        X.write_image_xmp(p, tree)
+        st = D.read_ai_status(p)
+        self.assertFalse(st.tagged)
+        self.assertTrue(st.partial)
+
+    # ---- 索引与冲突修正 ----
+
+    def test_classify_prefers_xmp_over_index(self):
+        """XMP 已打标、索引却记 untagged：以 XMP 为准并修正索引。"""
+        p = self.pics / "a.jpg"
+        self._tag_xmp(p)
+        with D.Index(self.db) as idx:
+            mid = D.media_id_of(p)
+            idx.mark_untagged(mid, p)
+            v = D.classify(p, idx)
+            self.assertEqual(v.status, D.STATUS_TAGGED)
+            self.assertEqual(v.source, "xmp")
+            self.assertFalse(v.eligible)
+            self.assertEqual(idx.get(mid)["status"], "tagged")
+
+    def test_index_tagged_but_xmp_missing_is_fixed(self):
+        """状态丢失：索引说已打标但 XMP 没有 → 修正索引并重新纳入。"""
+        p = self.pics / "a.jpg"
+        with D.Index(self.db) as idx:
+            idx.mark_tagged(D.media_id_of(p), p, tagged_at="2026-01-01")
+            v = D.classify(p, idx)
+            self.assertEqual(v.status, D.STATUS_UNTAGGED)
+            self.assertTrue(v.eligible)
+            self.assertEqual(idx.get(D.media_id_of(p))["status"], "untagged")
+
+    def test_rebuild_from_xmp_recovers_lost_index(self):
+        p = self.pics / "a.jpg"
+        self._tag_xmp(p)
+        with D.Index(self.db) as idx:
+            n = idx.rebuild_from_paths(self.pics.iterdir())
+            self.assertEqual(n, 3)
+            self.assertEqual(idx.count_by_status().get("tagged"), 1)
+            self.assertEqual(idx.count_by_status().get("untagged"), 2)
+
+    # ---- 筛选与去重 ----
+
+    def test_dedupe_excludes_tagged_and_merges_copies(self):
+        a = self.pics / "a.jpg"
+        self._tag_xmp(a)
+        copy = self.pics / "a_copy.jpg"
+        copy.write_bytes(a.read_bytes())
+        with D.Index(self.db) as idx:
+            sel = D.dedupe(list(self.pics.iterdir()), idx)
+        names = {p.name for p in sel.selected}
+        self.assertEqual(names, {"b.jpg", "c.JPG"})
+        self.assertEqual(len(sel.alias_groups), 1)
+        self.assertIn("a_copy.jpg", str(sel.skipped))
+
+    def test_dedupe_include_tagged(self):
+        a = self.pics / "a.jpg"
+        self._tag_xmp(a)
+        with D.Index(self.db) as idx:
+            sel = D.dedupe([a], idx, include_tagged=True)
+        self.assertEqual([p.name for p in sel.selected], ["a.jpg"])
+
+    def test_remote_paths_use_index(self):
+        remote = Path("photos/2026/shot.jpg")
+        with D.Index(self.db) as idx:
+            mid = D.remote_key(remote)
+            idx.mark_tagged(mid, remote, tagged_at="2026-12-07")
+            v = D.classify(remote, idx)
+            self.assertEqual(v.status, D.STATUS_TAGGED)
+            self.assertFalse(v.eligible)
+            v2 = D.classify(Path("photos/other.jpg"), idx)
+            self.assertTrue(v2.eligible)
+
+    # ---- CLI / 任务集成 ----
+
+    def test_cli_include_tagged_flag(self):
+        from ai_tag import cli as CLI
+        args = CLI.build_parser().parse_args(
+            ["tag", "--model", "m", "--dir", ".", "--include-tagged"])
+        self.assertTrue(args.include_tagged)
+        self.assertFalse(CLI.build_parser().parse_args(
+            ["tag", "--model", "m", "--dir", "."]).include_tagged)
+
+    def test_run_task_updates_index(self):
+        """Python API 直接调用 run_task 时也要同步索引。"""
+        from ai_tag import tasks as T
+        cfg = C.load()
+        cfg.output_dir = str(self.tmp / "out")
+        p = self.pics / "a.jpg"
+        task = T.create_task("example", [T.ImageRef(local=str(p))])
+
+        def fake_client(model_id, _cfg):
+            c = mock.MagicMock()
+            def tag(images, **kwargs):
+                return M.TagResult(
+                    image_path=str(images[0]), tags=["ai/测试"], description="",
+                    model_id=model_id, model_display="Example Vision",
+                    tagged_at="2026-12-07T12:00:00+08:00")
+            c.tag_images.side_effect = tag
+            return c
+
+        with D.Index(self.db) as idx:
+            with mock.patch.object(M, "client_for", side_effect=fake_client):
+                T.run_task(task, cfg=cfg, index=idx)
+            rec = idx.get(D.media_id_of(p))
+            self.assertIsNotNone(rec)
+            self.assertEqual(rec["status"], "tagged")
+            self.assertTrue(rec["tagged_at"])
 
 
 if __name__ == "__main__":

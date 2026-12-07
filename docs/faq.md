@@ -201,6 +201,19 @@ exiftool -XMP-dc:Subject-=ai/婚礼 photo.jpg
 ### 打了标签，XMP 里却没有 `ai:taggedAt`
 
 检查是否用了 `--no-writeback`——这个参数只生成汇总 JSON，不碰照片。
+另外，只有标签没有 `ai:taggedAt` 的「半成品」XMP 会按**未打标**处理，
+下次仍会被选中——这是故意的，避免把不完整的结果当成完成。
+
+### 为什么第二批处理时有些照片被跳过了
+
+默认会排除已打标图片和同内容副本。用 `status --dir ... -r` 看跳过原因；
+需要重打时加 `--include-tagged`。索引位置与重建方法见
+[dedup-and-state.md](dedup-and-state.md)。
+
+### 索引文件能删吗
+
+能。索引只是 XMP 的本地缓存，删掉后用 `reindex --dir ... -r` 重建即可，
+不会丢打标结果——事实源一直在照片的 XMP 里。
 
 ### 能把结果直接写进 Lightroom 目录吗
 

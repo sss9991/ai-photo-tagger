@@ -33,6 +33,8 @@
 - **递归扫描**：一条命令扫完整棵目录树，自动跳过 `@eaDir`、`#recycle` 等系统垃圾目录
 - **默认只打标 JPG/JPEG**：`.jpg` `.jpeg` 大小写不敏感，相机源文件默认排除；
   需要时用 `--include-raw` 显式纳入（本地与 NAS 一致）
+- **自动排除已打标图片**：`media_id` 内容判重 + XMP 权威判定，重复导入不重复扣费
+- **本地状态索引**：SQLite 缓存打标状态，`status` / `reindex` 可查看与重建
 - **实时进度**：总数 / 百分比 / 已完成 / 成功 / 失败 / 剩余 / 预计剩余，同一行刷新
 - **依赖极简**：核心只需 `pillow`（上传前缩放）；SMB 支持是可选的，HTTP 走标准库
 
@@ -93,7 +95,16 @@ cp ai_tag/config.example.json ai_tag/config.json
 python3 -m ai_tag.cli tag --model my-vision-model --dir ~/Pictures/wedding --recursive --dry-run
 ```
 
-`--dry-run` 只列文件、不调模型、不花钱。
+`--dry-run` 只列文件、不调模型、不花钱，并打印跳过统计：
+
+```
+共 5 张候选：待打标 3 张，跳过 2 张；归并重复副本 1 张
+    跳过 1 张：已打标
+    跳过 1 张：重复副本
+```
+
+已打标的图片和同内容副本默认不进入批次；要重打加 `--include-tagged`。
+维护流程见 [docs/dedup-and-state.md](docs/dedup-and-state.md)。
 
 ### 3. 正式打标
 
@@ -238,6 +249,7 @@ for r in task.results:
 ```
 ai_tag/
 ├── config.py    配置加载：文件 + 环境变量，多来源合并，敏感信息不硬编码
+├── dedup.py     去重：稳定 media_id、XMP 权威判定、SQLite 状态索引
 ├── imageprep.py 上传前处理：缩略图缩放、RAW 内嵌预览提取、透明通道铺底
 ├── models.py    模型客户端：OpenAI 兼容 /chat/completions，多模态 base64 输入
 ├── storage.py   NAS 访问：FileAccess 抽象 + SambaAccess（SMB2/3 + SMB1 自动降级）
@@ -257,7 +269,7 @@ ai_tag/
 python3 -m unittest discover -s tests -v
 ```
 
-75 项单元测试，不需要真实 API key 或 NAS 凭据（模型与存储层都用 mock）。
+108 项单元测试，不需要真实 API key 或 NAS 凭据（模型与存储层都用 mock）。
 
 另有一个端到端验证脚本，起本地 mock 网关、解码服务端实际收到的图片并量尺寸：
 

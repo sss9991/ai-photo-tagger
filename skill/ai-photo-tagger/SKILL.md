@@ -7,7 +7,7 @@ description_zh: "用视觉大模型批量给照片打标签，并把关键词、
 description_en: "Batch tag photos with vision LLMs and write the tags back into XMP metadata readable by Lightroom, Bridge and digiKam."
 category: "media"
 author: "Schumi"
-version: "1.1.2"
+version: "1.2.0"
 ---
 
 # AI 照片打标
@@ -124,7 +124,22 @@ python3 "$SKILL_DIR/scripts/ai_tag_cli.py" tag \
   --dry-run
 ```
 
-输出会列出所有将被处理的文件。**把张数和文件列表摘要给用户看，让他确认后再继续。**
+输出会列出所有将被处理的文件，以及跳过统计。**把张数和文件列表摘要给用户看，让他确认后再继续。**
+
+**已打标的图片默认自动排除**，同内容副本也会归并——这是为了避免重复扣费。
+判定以图片里的 XMP 为准，本地 SQLite 索引只是缓存。输出类似：
+
+```
+共 5 张候选：待打标 3 张，跳过 2 张；归并重复副本 1 张
+    跳过 1 张：已打标
+    跳过 1 张：重复副本
+    需要重打时加 --include-tagged
+```
+
+用户要求修正标签或换模型重打时，才加 `--include-tagged`：
+```bash
+python3 "$SKILL_DIR/scripts/ai_tag_cli.py" tag --model vision --dir ... -r --include-tagged --dry-run
+```
 
 **默认只扫 JPG/JPEG**（`.jpg` `.jpeg`，大小写不敏感），相机源文件默认排除。
 如果用户目录里有 ARW/NEF/CR2 等 RAW 且希望一并处理，必须显式加 `--include-raw`：
@@ -213,12 +228,35 @@ python3 "$SKILL_DIR/scripts/ai_tag_cli.py" tag --model vision \
 | `--dir PATH` | 本地目录 |
 | `--remote PATH` | NAS 目录，相对共享根；`""` 表示根 |
 | `-r`, `--recursive` | 递归所有子目录 |
-| `--dry-run` | 只列文件，不调模型、不写盘 |
+| `--dry-run` | 只列文件，不调模型、不写盘，并打印跳过统计 |
+| `--include-tagged` | 把已打标图片也纳入（默认排除）；仅用于修正标签或换模型重打 |
+| `--include-raw` | 把相机源文件也纳入（默认只扫 JPG/JPEG） |
 | `--no-writeback` | 只打标不写 XMP（只出汇总 JSON） |
 | `--overwrite-desc` | 用 AI 描述覆盖已有描述（默认只在为空时写） |
 | `--model NAME` | 用哪个已配置的模型 |
 | `--max-size N` | 上传前缩略图长边上限，默认取配置（1536） |
 | `--max-size original` | 原尺寸上传，不缩放 |
+
+### 去重与状态维护
+
+默认排除已打标图片和重复副本，身份用「剥离 XMP 后的内容哈希」，
+所以回写不会让同一张图变成新图。XMP 是事实源，索引冲突时以 XMP 为准。
+
+```bash
+# 查看覆盖情况
+python3 "$SKILL_DIR/scripts/ai_tag_cli.py" status --dir ~/Pictures -r
+
+# 索引丢失/换机器后从 XMP 重建（不改图片）
+python3 "$SKILL_DIR/scripts/ai_tag_cli.py" reindex --dir ~/Pictures -r
+
+# doctor 里也有「去重索引」段，确认索引位置与状态
+python3 "$SKILL_DIR/scripts/ai_tag_cli.py" doctor
+```
+
+索引默认在 `~/.ai_photo_tagger/index.sqlite3`，可用 `AITAG_INDEX_DB` 或配置里的
+`index_db` 改位置。索引只读时会自动降级为逐张读 XMP，判定仍准确。
+**并发选择、失败冷却、别名副本的 XMP 同步尚未实现**（属第二期），
+如用户要求严格的成本兜底，先说明这个边界。细节见 `references/dedup-and-state.md`。
 
 ### 上传尺寸与成本
 
@@ -280,6 +318,9 @@ exiftool -XMP-dc:Subject -XMP-ai:model photo.jpg
 | `No route to host` (NAS) | 先 `ping` 和 `nc -vz host 445` 确认端口通；程序会自动降级 SMB1 重试 |
 | 模型返回非 JSON | 看报错附带的原始返回；可换低温度模型 |
 | 大部分失败 | 大概率是钥匙/网关问题，先跑单张验证 |
+| `status` 显示已打标但 `tag` 仍选中 | XMP 里只有标签没有 `ai:taggedAt`（半成品），按未打标处理；检查回写是否完整 |
+| 索引位置不对 | 查 `AITAG_INDEX_DB` 与配置 `index_db`，`doctor` 会打印实际位置 |
+| 换了机器索引全空 | 正常，索引是本地缓存；跑 `reindex --dir ... -r` 从 XMP 重建 |
 
 详细的排查见 skill 目录下的 `references/troubleshooting.md`。
 

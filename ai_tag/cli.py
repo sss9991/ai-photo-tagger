@@ -35,11 +35,12 @@ import time
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterable, Optional
+from typing import Callable, Dict, Iterable, Optional
 
 try:
     # 正常情况：作为包的一部分运行（python3 -m ai_tag.cli）
     from . import config as C
+    from . import dedup as D
     from . import imageprep as I
     from . import models as M
     from . import preflight as P
@@ -54,6 +55,7 @@ except ImportError:
     if str(_here) not in sys.path:
         sys.path.insert(0, str(_here))
     import config as C
+    import dedup as D
     import imageprep as I
     import models as M
     import preflight as P
@@ -423,12 +425,49 @@ def cmd_tag(args):
     if scan_stats.raw_skipped:
         print(f"已排除 {scan_stats.raw_skipped} 个相机源文件（ARW/NEF/CR2…）；"
               "如需一起打标，加 --include-raw")
+
+    # 去重过滤：XMP 是事实源，索引只是缓存。已打标图片默认排除，
+    # 同一 media_id 的副本只保留一个代表。--include-tagged 可显式重打。
+    index_path = Path(cfg.index_db).expanduser() if cfg.index_db else None
+    index = D.Index(index_path)
+    # 本地图按内容哈希判定；远程图本地不可读，只能按索引里的路径判定。
+    # 分开跑避免远程相对路径恰好与本地文件同名时被误判为本地图。
+    local_selection = D.dedupe(
+        [Path(i.local) for i in images if i.local], index,
+        include_tagged=args.include_tagged, is_remote=False)
+    remote_selection = D.dedupe(
+        [Path(i.remote) for i in images if i.remote], index,
+        include_tagged=args.include_tagged, is_remote=True)
+    selection = D.SelectionResult(
+        selected=local_selection.selected + remote_selection.selected,
+        skipped=local_selection.skipped + remote_selection.skipped,
+        alias_groups={**local_selection.alias_groups,
+                      **remote_selection.alias_groups})
+    kept = {str(p) for p in selection.selected}
+    images = [i for i in images if (i.local or i.remote) in kept]
+    print(selection.summary())
+    if selection.skipped:
+        reasons: Dict[str, int] = {}
+        for v in selection.skipped:
+            key = "已打标" if v.status == D.STATUS_TAGGED else (
+                  "重复副本" if v.status == "duplicate" else v.reason.split("（")[0])
+            reasons[key] = reasons.get(key, 0) + 1
+        for key, n in sorted(reasons.items(), key=lambda x: -x[1]):
+            print(f"    跳过 {n} 张：{key}")
+        if not args.include_tagged and any(v.status == D.STATUS_TAGGED
+                                           for v in selection.skipped):
+            print("    需要重打时加 --include-tagged")
+
     if not images:
+        index.close()
         print("没有找到可打标签的图片", file=sys.stderr)
         if not args.recursive:
             print("提示：如果图片都在子目录里，加上 --recursive 递归扫描", file=sys.stderr)
         if scan_stats.raw_skipped and not args.include_raw:
             print("提示：目录里只有相机源文件，加 --include-raw 才能打标", file=sys.stderr)
+        if selection.skipped and any(v.status == D.STATUS_TAGGED
+                                     for v in selection.skipped):
+            print("提示：候选图都已打标，加 --include-tagged 可重新打标", file=sys.stderr)
         return 2
 
     # 环境自检放在最前面。缺依赖属于「环境问题」，不是「这张图识别失败」，
@@ -460,6 +499,7 @@ def cmd_tag(args):
                     label += f"  →  无法准备：{exc}"
             print("  -", label)
         print(f"（--dry-run：只列出 {len(images)} 张，未调用模型）")
+        index.close()
         return 0
 
     task = T.create_task(args.model, images)
@@ -468,16 +508,20 @@ def cmd_tag(args):
         T.run_task(task, progress_cb=reporter,
                    writeback=not args.no_writeback,
                    overwrite_desc=args.overwrite_desc,
-                   max_edge=max_edge)
+                   max_edge=max_edge, index=index)
     except (C.ConfigError, S.StorageError) as exc:
         reporter.finish()
+        index.close()
         print(f"任务中断：{exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         reporter.finish()
+        index.close()
         print("已中断：已处理完的图片 XMP 已写入，未处理的保持原样。", file=sys.stderr)
         return 130
     reporter.finish()
+
+    index.close()
 
     print(f"完成：共 {task.total} 张，成功 {len(task.results)}，失败 {len(task.failures)}")
     for r in task.results:
@@ -569,6 +613,19 @@ def cmd_doctor(args):
         print(f"  默认长边    {'原尺寸' if cfg.max_edge is None else f'{cfg.max_edge}px'}")
         print()
 
+    idx = _open_index(args)
+    print("去重索引")
+    print(f"  位置        {idx.path}")
+    if idx.available:
+        cnt = idx.count_by_status()
+        print(f"  状态        {cnt or '（空）'}")
+        print("  事实源      XMP（索引只是缓存，冲突时以 XMP 为准）")
+    else:
+        print(f"  ⚠ 不可用    {idx.error}")
+        print("  影响        退化为逐张读 XMP，判定仍准确，只是没有缓存加速")
+    idx.close()
+    print()
+
     print("功能自检")
     with tempfile.TemporaryDirectory() as td:
         d = Path(td)
@@ -633,6 +690,75 @@ def cmd_doctor(args):
     return 0
 
 
+def _open_index(args) -> D.Index:
+    cfg = C.load()
+    return D.Index(Path(cfg.index_db).expanduser() if cfg.index_db else None)
+
+
+def cmd_status(args):
+    """查看某目录的打标覆盖情况，或查看整个索引的状态分布。"""
+    index = _open_index(args)
+    print(f"索引位置：{index.path}")
+    if not index.available:
+        print(f"  ⚠ 索引不可用：{index.error}；改用逐张读 XMP，结果仍准确。")
+    counts = index.count_by_status()
+    if not args.dir:
+        print("\n索引状态分布")
+        if counts:
+            for k in sorted(counts):
+                print(f"  {k:<20} {counts[k]} 张")
+        else:
+            print("  （索引为空）")
+        index.close()
+        return 0
+
+    root = Path(args.dir).expanduser()
+    print(f"\n扫描本地目录 {root}"
+          f"（{'递归' if args.recursive else '仅当前层'}）")
+    try:
+        paths = list(_iter_local_images(root, args.recursive, False))
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        index.close()
+        print(f"错误：{exc}", file=sys.stderr)
+        return 2
+    selection = D.dedupe(paths, index)
+    print(selection.summary())
+    for v in selection.skipped:
+        print(f"  跳过  {v.describe()}")
+    print("\n索引状态分布")
+    counts = index.count_by_status()
+    for k in sorted(counts):
+        print(f"  {k:<20} {counts[k]} 张")
+    index.close()
+    return 0
+
+
+def cmd_reindex(args):
+    """索引丢失/损坏后，从图片 XMP 重建缓存（不会修改图片）。"""
+    root = Path(args.dir).expanduser()
+    index = _open_index(args)
+    print(f"索引位置：{index.path}")
+    if not index.available:
+        index.close()
+        print(f"错误：索引不可写：{index.error}", file=sys.stderr)
+        return 2
+    try:
+        paths = list(_iter_local_images(root, args.recursive, True))
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        index.close()
+        print(f"错误：{exc}", file=sys.stderr)
+        return 2
+    before = index.count_by_status()
+    n = index.rebuild_from_paths(paths)
+    after = index.count_by_status()
+    index.close()
+    print(f"从 {len(paths)} 张图片重建了 {n} 条记录（按 XMP 判定）。")
+    print(f"重建前：{before or '{}'}")
+    print(f"重建后：{after}")
+    print("提示：XMP 是事实源，重建只更新本地缓存，不会改动任何图片。")
+    return 0
+
+
 def build_parser():
     ap = argparse.ArgumentParser(prog="ai_tag", description="图片 AI 打标签")
     ap.add_argument("-V", "--version", action="version",
@@ -661,6 +787,8 @@ def build_parser():
     t.add_argument("--include-raw", action="store_true",
                    help="把相机源文件（ARW/NEF/CR2/CR3/DNG 等）也纳入打标范围；"
                         "默认只扫描 JPG/JPEG，源文件一律跳过")
+    t.add_argument("--include-tagged", action="store_true",
+                   help="把已打标的图片也纳入（默认自动排除）；用于修正标签或换模型重打")
     t.add_argument("--dry-run", action="store_true")
     t.add_argument("--max-size", "--max-size-edge", dest="max_size",
                    default=None, metavar="N|original",
@@ -675,6 +803,16 @@ def build_parser():
 
     doc = sub.add_parser("doctor", help="环境自检：依赖 / 配置 / 尺寸处理 / 回写目标")
     doc.set_defaults(func=cmd_doctor)
+
+    st = sub.add_parser("status", help="查看打标覆盖情况与索引状态")
+    st.add_argument("--dir", help="本地目录；不传则只显示索引状态分布")
+    st.add_argument("-r", "--recursive", action="store_true")
+    st.set_defaults(func=cmd_status)
+
+    ri = sub.add_parser("reindex", help="索引丢失后从 XMP 重建（不改图片）")
+    ri.add_argument("--dir", required=True, help="要重建的本地目录")
+    ri.add_argument("-r", "--recursive", action="store_true")
+    ri.set_defaults(func=cmd_reindex)
 
     return ap
 

@@ -179,6 +179,9 @@ class Config:
         self.batch_size = int(file_cfg.get("batch_size", 8))
         self.concurrency = int(file_cfg.get("concurrency", 2))
         self.output_dir = str(file_cfg.get("output_dir", "") or (_HERE / "output"))
+        # 去重状态索引位置。留空时用 ~/.ai_photo_tagger/index.sqlite3；
+        # 环境变量 AITAG_INDEX_DB 优先级最高（由 dedup.default_index_path 处理）。
+        self.index_db = str(file_cfg.get("index_db", "") or "")
         # 上传前缩略图长边上限；None 表示不缩放（用原尺寸）。
         # 可被命令行 --max-size 覆盖。
         from .imageprep import DEFAULT_MAX_EDGE, normalize_max_edge

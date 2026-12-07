@@ -27,6 +27,7 @@
 - `xmp_tag` 不认识"AI 标签"这个概念，它只会往 XMP 里写键值对
 - `storage` 不认识标签，它只会 list / download / upload / read_bytes
 - `tasks` 不关心 XMP 格式，也不关心 SMB 协议
+- `dedup` 不调用模型，只回答"这张图该不该进入下一批"
 
 所以：
 
@@ -35,6 +36,18 @@
 - 想换打标策略 → 只改 `models.py` 的 prompt 或解析
 
 ## 各模块职责
+
+### dedup.py
+
+防重复选择（第一期）。职责：
+
+- 算 `media_id`：剥离 XMP 段后的内容 SHA-256，对回写稳定
+- 读 XMP 判定是否已打标（`ai/` 标签 + `ai:taggedAt`）——**事实源**
+- 维护本地 SQLite 索引——**速度层**，与 XMP 冲突时以 XMP 为准并反向修正
+- 集合内按 `media_id` 归并重复副本
+
+`cli` 在扫描后调用它过滤；`tasks.run_task(index=...)` 在回写成功后同步索引。
+详见 [dedup-and-state.md](dedup-and-state.md)。
 
 ### config.py
 

@@ -28,6 +28,7 @@ import json
 import os
 import sqlite3
 import sys
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -225,9 +226,14 @@ class Index:
         self.available = True
         self.error = ""
         self._conn: Optional[sqlite3.Connection] = None
+        # 并发打标时多个工作线程会同时更新索引。SQLite 单连接不能跨线程使用，
+        # 因此显式放开 check_same_thread，并用一把可重入锁把所有访问串行化。
+        # 可重入是为了让 get()/_upsert() 这类内部互相调用的方法不会自锁。
+        self._lock = threading.RLock()
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            self._conn = sqlite3.connect(str(self.path), timeout=10)
+            self._conn = sqlite3.connect(str(self.path), timeout=10,
+                                         check_same_thread=False)
             self._conn.row_factory = sqlite3.Row
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA busy_timeout=10000")
@@ -239,11 +245,12 @@ class Index:
             self._conn = None
 
     def close(self) -> None:
-        if self._conn is not None:
-            try:
-                self._conn.close()
-            finally:
-                self._conn = None
+        with self._lock:
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                finally:
+                    self._conn = None
 
     def __enter__(self) -> "Index":
         return self
@@ -252,73 +259,83 @@ class Index:
         self.close()
 
     def get(self, media_id: str) -> Optional[dict]:
-        if self._conn is None:
-            return None
-        row = self._conn.execute(
-            "SELECT * FROM images WHERE media_id=?", (media_id,)).fetchone()
-        return dict(row) if row is not None else None
+        with self._lock:
+            if self._conn is None:
+                return None
+            row = self._conn.execute(
+                "SELECT * FROM images WHERE media_id=?", (media_id,)).fetchone()
+            return dict(row) if row is not None else None
 
     def find_by_path(self, path: str) -> Optional[dict]:
         """按已知路径查记录。供 NAS 远程图片使用（本地文件不可直接读）。"""
-        if self._conn is None:
+        with self._lock:
+            if self._conn is None:
+                return None
+            target = str(path)
+            for row in self._conn.execute("SELECT * FROM images").fetchall():
+                if row["path"] == target or target in (row["aliases"] or ""):
+                    return dict(row)
             return None
-        target = str(path)
-        for row in self._conn.execute("SELECT * FROM images").fetchall():
-            if row["path"] == target or target in (row["aliases"] or ""):
-                return dict(row)
-        return None
 
     def count_by_status(self) -> Dict[str, int]:
-        if self._conn is None:
-            return {}
-        rows = self._conn.execute(
-            "SELECT status, COUNT(*) AS n FROM images GROUP BY status").fetchall()
-        return {r["status"]: int(r["n"]) for r in rows}
+        with self._lock:
+            if self._conn is None:
+                return {}
+            rows = self._conn.execute(
+                "SELECT status, COUNT(*) AS n FROM images GROUP BY status").fetchall()
+            return {r["status"]: int(r["n"]) for r in rows}
 
     def all_records(self, status: Optional[str] = None) -> List[dict]:
-        if self._conn is None:
-            return []
-        if status:
-            rows = self._conn.execute(
-                "SELECT * FROM images WHERE status=? ORDER BY path", (status,)).fetchall()
-        else:
-            rows = self._conn.execute("SELECT * FROM images ORDER BY path").fetchall()
-        return [dict(r) for r in rows]
+        with self._lock:
+            if self._conn is None:
+                return []
+            if status:
+                rows = self._conn.execute(
+                    "SELECT * FROM images WHERE status=? ORDER BY path", (status,)).fetchall()
+            else:
+                rows = self._conn.execute("SELECT * FROM images ORDER BY path").fetchall()
+            return [dict(r) for r in rows]
 
     def _upsert(self, media_id: str, path: Path, status: str, **kw: object) -> None:
-        if self._conn is None:
-            return
-        now = _now()
-        try:
-            st = path.stat()
-            size, mtime = st.st_size, st.st_mtime
-        except OSError:
-            size, mtime = 0, 0
-        existing = self.get(media_id) or {}
-        aliases = kw.pop("aliases", None)
-        if aliases is None:
-            aliases = existing.get("aliases", "[]")
-        if isinstance(aliases, (list, tuple, set)):
-            aliases = json.dumps(sorted(set(str(a) for a in aliases)), ensure_ascii=False)
-        fields = {
-            "path": str(path), "aliases": aliases, "status": status,
-            "size": size, "mtime": mtime,
-            "tagged_at": kw.get("tagged_at", existing.get("tagged_at", "")),
-            "model": kw.get("model", existing.get("model", "")),
-            "prompt_version": kw.get("prompt_version", existing.get("prompt_version", "")),
-            "attempts": kw.get("attempts", existing.get("attempts", 0)),
-            "last_error": kw.get("last_error", ""),
-            "batch_id": kw.get("batch_id", existing.get("batch_id", "")),
-            "updated_at": now,
-        }
-        cols = ", ".join(["media_id"] + list(fields))
-        marks = ", ".join(["?"] * (len(fields) + 1))
-        assigns = ", ".join(f"{k}=excluded.{k}" for k in fields)
-        self._conn.execute(
-            f"INSERT INTO images ({cols}) VALUES ({marks}) "
-            f"ON CONFLICT(media_id) DO UPDATE SET {assigns}",
-            [media_id] + list(fields.values()))
-        self._conn.commit()
+        # 整段读-改-写都在同一把锁内，避免并发时 existing 与写入之间被别的线程插入。
+        with self._lock:
+            if self._conn is None:
+                return
+            now = _now()
+            try:
+                st = path.stat()
+                size, mtime = st.st_size, st.st_mtime
+            except OSError:
+                size, mtime = 0, 0
+            existing = self.get(media_id) or {}
+            aliases = kw.pop("aliases", None)
+            if aliases is None:
+                aliases = existing.get("aliases", "[]")
+            if isinstance(aliases, (list, tuple, set)):
+                aliases = json.dumps(sorted(set(str(a) for a in aliases)), ensure_ascii=False)
+            fields = {
+                "path": str(path), "aliases": aliases, "status": status,
+                "size": size, "mtime": mtime,
+                "tagged_at": kw.get("tagged_at", existing.get("tagged_at", "")),
+                "model": kw.get("model", existing.get("model", "")),
+                "prompt_version": kw.get("prompt_version", existing.get("prompt_version", "")),
+                "attempts": kw.get("attempts", existing.get("attempts", 0)),
+                "last_error": kw.get("last_error", ""),
+                "batch_id": kw.get("batch_id", existing.get("batch_id", "")),
+                "updated_at": now,
+            }
+            cols = ", ".join(["media_id"] + list(fields))
+            marks = ", ".join(["?"] * (len(fields) + 1))
+            assigns = ", ".join(f"{k}=excluded.{k}" for k in fields)
+            try:
+                self._conn.execute(
+                    f"INSERT INTO images ({cols}) VALUES ({marks}) "
+                    f"ON CONFLICT(media_id) DO UPDATE SET {assigns}",
+                    [media_id] + list(fields.values()))
+                self._conn.commit()
+            except sqlite3.Error:
+                # 索引写失败不应阻断打标；保留 no-op 降级语义。
+                pass
 
     def mark_tagged(self, media_id: str, path: Path, *, tagged_at: str = "",
                     model: str = "", prompt_version: str = "",
@@ -336,23 +353,25 @@ class Index:
 
     def mark_failed(self, media_id: str, path: Path, error: str,
                     attempts: int = 1, batch_id: str = "") -> None:
-        rec = self.get(media_id) or {}
-        self._upsert(media_id, path, STATUS_FAILED, error=str(error)[:1000],
-                     attempts=int(rec.get("attempts", 0)) + int(attempts),
-                     batch_id=batch_id)
+        with self._lock:
+            rec = self.get(media_id) or {}
+            self._upsert(media_id, path, STATUS_FAILED, error=str(error)[:1000],
+                         attempts=int(rec.get("attempts", 0)) + int(attempts),
+                         batch_id=batch_id)
 
     def mark_skipped(self, media_id: str, path: Path) -> None:
         self._upsert(media_id, path, STATUS_SKIPPED)
 
     def add_alias(self, media_id: str, path: Path) -> None:
-        rec = self.get(media_id) or {}
-        try:
-            current = json.loads(rec.get("aliases") or "[]")
-        except (ValueError, TypeError):
-            current = []
-        current.append(str(path))
-        self._upsert(media_id, path, rec.get("status", STATUS_TAGGED),
-                     aliases=current)
+        with self._lock:
+            rec = self.get(media_id) or {}
+            try:
+                current = json.loads(rec.get("aliases") or "[]")
+            except (ValueError, TypeError):
+                current = []
+            current.append(str(path))
+            self._upsert(media_id, path, rec.get("status", STATUS_TAGGED),
+                         aliases=current)
 
     def rebuild_from_paths(self, paths: Iterable[Path]) -> int:
         """从 XMP 重建索引，返回写入的记录数。用于索引丢失后的恢复。"""

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, asdict
 from datetime import datetime
 from pathlib import Path
@@ -152,6 +153,14 @@ def run_task(task: Task, *, progress_cb: Optional[Callable[[Dict[str, Any]], Non
     task.failures = []
     task.done_count = 0
 
+    # 并发数：配置优先，默认 5；至少 1，最多 32（防止误填拖垮网关）。
+    # concurrency=1 时走串行路径，行为与旧版完全一致（含 start/done 交替回调）。
+    try:
+        concurrency = int(getattr(cfg, "concurrency", 1) or 1)
+    except (TypeError, ValueError):
+        concurrency = 1
+    concurrency = max(1, min(32, concurrency))
+
     client = M.client_for(task.model_id, cfg)
     borrows_access = access is not None
     if access is None and any(img.remote for img in task.images):
@@ -160,74 +169,112 @@ def run_task(task: Task, *, progress_cb: Optional[Callable[[Dict[str, Any]], Non
     tmp_dir = Path(cfg.output_dir) / ".tmp" / task.id
     tmp_dir.mkdir(parents=True, exist_ok=True)
 
-    try:
-        for i, img in enumerate(task.images):
-            # 开始处理这一张：先回调一次，让调用方能显示"正在处理第 N 张"
-            task.current = img.local or img.remote or ""
-            task.phase = "start"
-            if progress_cb:
-                progress_cb(task.progress())
-            try:
-                local = _resolve_local(img, access, tmp_dir, i)
-                result = client.tag_images([local], max_edge=max_edge)
-                rec = asdict(result)
-                # 回写 XMP（默认开启；失败不阻断打标签，单独记录）
-                if writeback:
-                    try:
-                        wb = W.apply_result(result, img, access=access,
-                                            overwrite_desc=overwrite_desc)
-                        rec["writeback"] = "ok"
-                        rec["writeback_targets"] = wb.targets
-                        rec["uploaded"] = wb.uploaded
-                    except Exception as exc:  # noqa: BLE001
-                        rec["writeback"] = "error"
-                        rec["writeback_error"] = str(exc)
-                task.results.append(rec)
+    def process_one(i: int, img: ImageRef) -> tuple:
+        """处理单张图，返回 (rec, failure) 二元组，其中恰有一个非 None。
 
-                # 同步去重索引：只有 XMP 回写成功才记为 tagged，
-                # 否则下次仍应选中重试。回写失败但推理成功的场景不重复扣费，
-                # 因为标签结果已留在 rec 里（第二期会加入结果缓存）。
-                if index is not None:
-                    origin = Path(img.local) if img.local else Path(img.remote or "")
-                    if str(origin):
-                        try:
-                            from_local = bool(img.local)
-                            mid = (D.media_id_of(origin) if from_local
-                                   else D.remote_key(origin))
-                            ai = (D.read_ai_status(origin) if from_local
-                                  else D.AiStatus(False, "", ""))
-                            if rec.get("writeback") == "ok":
-                                index.mark_tagged(
-                                    mid, origin, tagged_at=ai.tagged_at,
-                                    model=ai.model or str(result.model_id or ""),
-                                    batch_id=task.id)
-                            else:
-                                index.mark_failed(
-                                    mid, origin,
-                                    rec.get("writeback_error") or "回写失败",
-                                    batch_id=task.id)
-                        except OSError:
-                            pass
-            except Exception as exc:  # noqa: BLE001
-                task.failures.append({
-                    "index": i,
-                    "local": img.local,
-                    "remote": img.remote,
-                    "error": str(exc),
-                })
-                if index is not None:
-                    origin = Path(img.local) if img.local else Path(img.remote or "")
-                    if str(origin):
-                        try:
-                            mid = (D.media_id_of(origin) if img.local
-                                   else D.remote_key(origin))
-                            index.mark_failed(mid, origin, str(exc), batch_id=task.id)
-                        except OSError:
-                            pass
-            task.done_count += 1
-            task.phase = "done"
-            if progress_cb:
-                progress_cb(task.progress())
+        本函数只做计算与副作用（推理 / 回写 / 索引），不碰 task 的可变状态，
+        因此可以安全地在线程池里并发执行。task 的写入统一在主线程按输入顺序完成。
+        """
+        try:
+            local = _resolve_local(img, access, tmp_dir, i)
+            result = client.tag_images([local], max_edge=max_edge)
+            rec = asdict(result)
+            # 回写 XMP（默认开启；失败不阻断打标签，单独记录）
+            if writeback:
+                try:
+                    wb = W.apply_result(result, img, access=access,
+                                        overwrite_desc=overwrite_desc)
+                    rec["writeback"] = "ok"
+                    rec["writeback_targets"] = wb.targets
+                    rec["uploaded"] = wb.uploaded
+                except Exception as exc:  # noqa: BLE001
+                    rec["writeback"] = "error"
+                    rec["writeback_error"] = str(exc)
+
+            # 同步去重索引：只有 XMP 回写成功才记为 tagged，
+            # 否则下次仍应选中重试。回写失败但推理成功的场景不重复扣费，
+            # 因为标签结果已留在 rec 里（第二期会加入结果缓存）。
+            if index is not None:
+                origin = Path(img.local) if img.local else Path(img.remote or "")
+                if str(origin):
+                    try:
+                        from_local = bool(img.local)
+                        mid = (D.media_id_of(origin) if from_local
+                               else D.remote_key(origin))
+                        ai = (D.read_ai_status(origin) if from_local
+                              else D.AiStatus(False, "", ""))
+                        if rec.get("writeback") == "ok":
+                            index.mark_tagged(
+                                mid, origin, tagged_at=ai.tagged_at,
+                                model=ai.model or str(result.model_id or ""),
+                                batch_id=task.id)
+                        else:
+                            index.mark_failed(
+                                mid, origin,
+                                rec.get("writeback_error") or "回写失败",
+                                batch_id=task.id)
+                    except OSError:
+                        pass
+            return rec, None
+        except Exception as exc:  # noqa: BLE001
+            failure = {
+                "index": i,
+                "local": img.local,
+                "remote": img.remote,
+                "error": str(exc),
+            }
+            if index is not None:
+                origin = Path(img.local) if img.local else Path(img.remote or "")
+                if str(origin):
+                    try:
+                        mid = (D.media_id_of(origin) if img.local
+                               else D.remote_key(origin))
+                        index.mark_failed(mid, origin, str(exc), batch_id=task.id)
+                    except OSError:
+                        pass
+            return None, failure
+
+    def emit() -> None:
+        if progress_cb:
+            progress_cb(task.progress())
+
+    try:
+        if concurrency == 1:
+            # 串行路径：保持旧版语义（每张先 start 回调，再 done 回调）
+            for i, img in enumerate(task.images):
+                task.current = img.local or img.remote or ""
+                task.phase = "start"
+                emit()
+                rec, failure = process_one(i, img)
+                if rec is not None:
+                    task.results.append(rec)
+                if failure is not None:
+                    task.failures.append(failure)
+                task.done_count += 1
+                task.phase = "done"
+                emit()
+        else:
+            # 并发路径：所有任务提交后立即并发执行；结果按输入顺序归并，
+            # 保证 results / failures 的顺序确定、与串行时一致。
+            with ThreadPoolExecutor(max_workers=concurrency) as pool:
+                futures = [pool.submit(process_one, i, img)
+                           for i, img in enumerate(task.images)]
+                for (i, img), fut in zip(enumerate(task.images), futures):
+                    task.current = img.local or img.remote or ""
+                    task.phase = "start"
+                    emit()
+                    try:
+                        rec, failure = fut.result()
+                    except Exception as exc:  # noqa: BLE001 兜底，process_one 已捕获
+                        rec, failure = None, {"index": i, "local": img.local,
+                                              "remote": img.remote, "error": str(exc)}
+                    if rec is not None:
+                        task.results.append(rec)
+                    if failure is not None:
+                        task.failures.append(failure)
+                    task.done_count += 1
+                    task.phase = "done"
+                    emit()
     finally:
         # 自己打开的才自己关；调用方传进来的连接由调用方管理
         if access is not None and not borrows_access:

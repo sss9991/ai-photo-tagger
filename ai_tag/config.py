@@ -177,7 +177,8 @@ class Config:
         self.models = _build_models(file_cfg)
         self.nas = _build_nas(file_cfg)
         self.batch_size = int(file_cfg.get("batch_size", 8))
-        self.concurrency = int(file_cfg.get("concurrency", 2))
+        # 并发打标线程数，默认 5。1 表示串行（旧行为）。
+        self.concurrency = int(file_cfg.get("concurrency", 5))
         self.output_dir = str(file_cfg.get("output_dir", "") or (_HERE / "output"))
         # 去重状态索引位置。留空时用 ~/.ai_photo_tagger/index.sqlite3；
         # 环境变量 AITAG_INDEX_DB 优先级最高（由 dedup.default_index_path 处理）。

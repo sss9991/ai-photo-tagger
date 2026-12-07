@@ -63,7 +63,7 @@ python3 -m ai_tag.cli models --verbose
     "domain": ""
   },
   "batch_size": 8,
-  "concurrency": 1,
+  "concurrency": 5,
   "max_edge": 1536,
   "output_dir": "output",
   "index_db": ""
@@ -101,7 +101,7 @@ python3 -m ai_tag.cli models --verbose
 | 字段 | 默认 | 说明 |
 |---|---|---|
 | `batch_size` | 8 | 预留，当前逐张处理 |
-| `concurrency` | 1 | 并发数，调高前确认网关不限流 |
+| `concurrency` | 5 | 并发打标线程数（1～32）；`1` 为串行。调高前确认网关不限流，撞 429 会自动退避重试 |
 | `max_edge` | `1536` | 上传前缩略图长边上限（像素）。设 `0` 或 `null` 表示原尺寸 |
 | `output_dir` | `output` | 结果汇总 JSON 与临时文件目录 |
 | `index_db` | `""` | 去重状态索引位置。留空用 `~/.ai_photo_tagger/index.sqlite3`；环境变量 `AITAG_INDEX_DB` 优先 |

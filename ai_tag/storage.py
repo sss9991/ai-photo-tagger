@@ -16,6 +16,7 @@ storage.py —— 文件访问层，首版实现 Samba(SMB) 协议，接口抽�
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import List, Optional
@@ -290,6 +291,11 @@ class SambaAccess(FileAccess):
         self.share = nas.get("share", "")
         self._backend = None
         self._backend_name = ""
+        # SMB 连接对象不是线程安全的（多个并发请求会串包）。并发打标时
+        # 所有线程共享同一个访问器，因此把网络操作串行化；推理仍并行，
+        # 只有下载/上传/列目录这些真正走连接的部分互斥。可重入锁用于
+        # download -> read_bytes、exists -> list 这类内部嵌套调用。
+        self._lock = threading.RLock()
 
     def _get_backend(self):
         if self._backend is not None:
@@ -322,18 +328,20 @@ class SambaAccess(FileAccess):
                 f"请确认 NAS 已开启 SMB 服务、共享名正确、账号密码正确。")
 
     def list(self, remote_dir: str = "") -> List[RemoteFile]:
-        b, name = self._get_backend()
-        try:
-            return b.list(remote_dir)
-        except Exception as exc:  # noqa: BLE001
-            raise StorageError(f"[{name}] 列出目录 {self.share}/{remote_dir} 失败：{exc}") from exc
+        with self._lock:
+            b, name = self._get_backend()
+            try:
+                return b.list(remote_dir)
+            except Exception as exc:  # noqa: BLE001
+                raise StorageError(f"[{name}] 列出目录 {self.share}/{remote_dir} 失败：{exc}") from exc
 
     def read_bytes(self, remote_path: str) -> bytes:
-        b, name = self._get_backend()
-        try:
-            return b.read_bytes(remote_path)
-        except Exception as exc:  # noqa: BLE001
-            raise StorageError(f"[{name}] 读取 {self.share}/{remote_path} 失败：{exc}") from exc
+        with self._lock:
+            b, name = self._get_backend()
+            try:
+                return b.read_bytes(remote_path)
+            except Exception as exc:  # noqa: BLE001
+                raise StorageError(f"[{name}] 读取 {self.share}/{remote_path} 失败：{exc}") from exc
 
     def download(self, remote_path: str, local_path: Path) -> Path:
         data = self.read_bytes(remote_path)
@@ -342,13 +350,14 @@ class SambaAccess(FileAccess):
         return local_path
 
     def upload(self, local_path: Path, remote_path: str) -> str:
-        b, name = self._get_backend()
-        rp = _clean(remote_path)
-        try:
-            b.upload(local_path, rp)
-        except Exception as exc:  # noqa: BLE001
-            raise StorageError(f"[{name}] 写入 {self.share}/{rp} 失败：{exc}") from exc
-        return rp
+        with self._lock:
+            b, name = self._get_backend()
+            rp = _clean(remote_path)
+            try:
+                b.upload(local_path, rp)
+            except Exception as exc:  # noqa: BLE001
+                raise StorageError(f"[{name}] 写入 {self.share}/{rp} 失败：{exc}") from exc
+            return rp
 
     def exists(self, remote_path: str) -> bool:
         rp = _clean(remote_path)
@@ -361,9 +370,10 @@ class SambaAccess(FileAccess):
         return False
 
     def close(self) -> None:
-        if self._backend is not None:
-            self._backend.close()
-            self._backend = None
+        with self._lock:
+            if self._backend is not None:
+                self._backend.close()
+                self._backend = None
 
 
 def open_access(cfg: Optional[C.Config] = None) -> FileAccess:

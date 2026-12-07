@@ -21,7 +21,7 @@
     "domain": ""
   },
   "batch_size": 8,
-  "concurrency": 2,
+  "concurrency": 5,
   "max_edge": 1536,
   "output_dir": "output",
   "index_db": ""

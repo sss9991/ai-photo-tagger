@@ -11,11 +11,13 @@ test_ai_tag.py —— ai_tag 模块的单元测试。
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import sys
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -1438,6 +1440,260 @@ class DedupTest(unittest.TestCase):
             self.assertIsNotNone(rec)
             self.assertEqual(rec["status"], "tagged")
             self.assertTrue(rec["tagged_at"])
+
+
+class ConcurrencyTest(unittest.TestCase):
+    """并发打标：结果完整性、顺序确定性、索引一致性、限流退避。"""
+
+    def _cfg(self, d, concurrency=5):
+        cfg = C.Config()
+        cfg.output_dir = str(Path(d) / "out")
+        cfg.concurrency = concurrency
+        return cfg
+
+    @staticmethod
+    def _real_image(path: Path) -> None:
+        """生成一张真正可被 Pillow 解码的图片（重试测试要走到 HTTP 层）。"""
+        from PIL import Image
+        Image.new("RGB", (32, 32), (120, 160, 210)).save(path, format="JPEG")
+
+    @staticmethod
+    def _fake_client(fail_on=()):
+        """构造一个 mock 客户端；fail_on 里的文件名抛异常。"""
+        def factory(model_id, _cfg):
+            c = mock.MagicMock()
+
+            def tag(images, **kwargs):
+                name = Path(images[0]).name
+                if name in fail_on:
+                    raise RuntimeError(f"模拟失败：{name}")
+                return M.TagResult(
+                    image_path=str(images[0]), tags=["ai/测试"], description="",
+                    model_id=model_id, model_display="x",
+                    tagged_at="2026-12-08T00:00:00+08:00")
+
+            c.tag_images.side_effect = tag
+            return c
+        return factory
+
+    def test_parallel_processes_all_images(self):
+        with tempfile.TemporaryDirectory() as d:
+            imgs = []
+            for n in ("a.jpg", "b.jpg", "c.jpg", "d.jpg", "e.jpg"):
+                p = Path(d) / n
+                p.write_bytes(n.encode())
+                imgs.append(T.ImageRef(local=str(p)))
+            task = T.create_task("example", imgs)
+            with mock.patch.object(M, "client_for",
+                                   side_effect=self._fake_client()):
+                T.run_task(task, cfg=self._cfg(d, concurrency=5),
+                           writeback=False)
+            self.assertEqual(task.done_count, 5)
+            self.assertEqual(len(task.results), 5)
+            self.assertEqual(len(task.failures), 0)
+
+    def test_results_order_matches_input(self):
+        """并发完成顺序可能不同，但归并后必须与输入顺序一致。"""
+        with tempfile.TemporaryDirectory() as d:
+            imgs = []
+            for n in ("first.jpg", "second.jpg", "third.jpg"):
+                p = Path(d) / n
+                p.write_bytes(n.encode())
+                imgs.append(T.ImageRef(local=str(p)))
+            task = T.create_task("example", imgs)
+
+            def factory(model_id, _cfg):
+                c = mock.MagicMock()
+
+                def tag(images, **kwargs):
+                    # 让后面的图先完成，制造与输入相反的真实完成顺序
+                    name = Path(images[0]).name
+                    delay = {"first.jpg": 0.05, "second.jpg": 0.02,
+                             "third.jpg": 0.0}[name]
+                    import time
+                    time.sleep(delay)
+                    return M.TagResult(
+                        image_path=str(images[0]), tags=[name], description="",
+                        model_id=model_id, model_display="x",
+                        tagged_at="2026-12-08T00:00:00+08:00")
+
+                c.tag_images.side_effect = tag
+                return c
+
+            with mock.patch.object(M, "client_for", side_effect=factory):
+                T.run_task(task, cfg=self._cfg(d, concurrency=3),
+                           writeback=False)
+            got = [r["image_path"].split("/")[-1] for r in task.results]
+            self.assertEqual(got, ["first.jpg", "second.jpg", "third.jpg"])
+
+    def test_partial_failure_keeps_all_records(self):
+        with tempfile.TemporaryDirectory() as d:
+            imgs = []
+            for n in ("ok1.jpg", "bad.jpg", "ok2.jpg", "ok3.jpg"):
+                p = Path(d) / n
+                p.write_bytes(n.encode())
+                imgs.append(T.ImageRef(local=str(p)))
+            task = T.create_task("example", imgs)
+            with mock.patch.object(M, "client_for",
+                                   side_effect=self._fake_client(fail_on={"bad.jpg"})):
+                T.run_task(task, cfg=self._cfg(d, concurrency=4),
+                           writeback=False)
+            self.assertEqual(task.done_count, 4)
+            self.assertEqual(len(task.results), 3)
+            self.assertEqual(len(task.failures), 1)
+            self.assertIn("bad.jpg", task.failures[0]["error"])
+
+    def test_index_consistent_under_parallel_writes(self):
+        """5 线程同时回写索引，记录条数与状态都应正确。"""
+        with tempfile.TemporaryDirectory() as d:
+            db = Path(d) / "idx.sqlite3"
+            imgs = []
+            for n in ("a.jpg", "b.jpg", "c.jpg", "d.jpg", "e.jpg"):
+                p = Path(d) / n
+                p.write_bytes(n.encode())
+                imgs.append(T.ImageRef(local=str(p)))
+
+            def fake_client(model_id, _cfg):
+                c = mock.MagicMock()
+
+                def tag(images, **kwargs):
+                    return M.TagResult(
+                        image_path=str(images[0]), tags=["ai/测试"],
+                        description="", model_id=model_id, model_display="x",
+                        tagged_at="2026-12-08T00:00:00+08:00")
+
+                c.tag_images.side_effect = tag
+                return c
+
+            def fake_writeback(result, img, **kwargs):
+                r = mock.MagicMock()
+                r.targets = ["JPEG 内嵌 XMP"]
+                r.uploaded = False
+                return r
+
+            with D.Index(db) as idx:
+                with mock.patch.object(M, "client_for", side_effect=fake_client), \
+                     mock.patch.object(WB, "apply_result", side_effect=fake_writeback), \
+                     mock.patch.object(D, "read_ai_status",
+                                       side_effect=lambda p: D.AiStatus(
+                                           True, "2026-12-08T00:00:00+08:00", "example")):
+                    task = T.create_task("example", imgs)
+                    T.run_task(task, cfg=self._cfg(d, concurrency=5), index=idx)
+                counts = idx.count_by_status()
+            self.assertEqual(counts.get("tagged", 0), 5)
+
+    def test_serial_path_when_concurrency_one(self):
+        """concurrency=1 保留旧语义：start/done 严格交替。"""
+        with tempfile.TemporaryDirectory() as d:
+            imgs = []
+            for n in ("a.jpg", "b.jpg"):
+                p = Path(d) / n
+                p.write_bytes(b"x")
+                imgs.append(T.ImageRef(local=str(p)))
+            task = T.create_task("example", imgs)
+            events = []
+            with mock.patch.object(M, "client_for",
+                                   side_effect=self._fake_client()):
+                T.run_task(task, cfg=self._cfg(d, concurrency=1),
+                           progress_cb=events.append, writeback=False)
+            self.assertEqual([e["phase"] for e in events],
+                             ["start", "done", "start", "done"])
+
+    def test_default_concurrency_is_five(self):
+        with tempfile.TemporaryDirectory() as d:
+            empty = Path(d) / "empty.json"
+            empty.write_text("{}", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"AITAG_CONFIG": str(empty)}):
+                cfg = C.Config()
+            self.assertEqual(cfg.concurrency, 5)
+
+    def test_retry_on_429_then_success(self):
+        """第一次 429、第二次成功：重试后拿到结果。"""
+        cfg = C.Config()
+        cfg.concurrency = 1
+        client = M.OpenAIChatClient({
+            "id": "m", "endpoint": "https://x.test/v1",
+            "api_key": "k", "vision": True,
+            "max_retries": 3, "retry_base": 0,
+        })
+
+        def make_http_error(code):
+            err = urllib.error.HTTPError(
+                "https://x.test/v1/chat/completions", code, "err", {}, None)
+            err.read = lambda: b'{"error":{"message":"rate limited"}}'
+            return err
+
+        ok_resp = json.dumps({
+            "choices": [{"message": {"content":
+                '{"tags": ["x"], "description": "ok"}'}}]
+        }).encode()
+
+        call_count = {"n": 0}
+
+        def fake_urlopen(req, timeout=None):
+            call_count["n"] += 1
+            if call_count["n"] == 1:
+                raise make_http_error(429)
+            return io.BytesIO(ok_resp)
+
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "a.jpg"
+            self._real_image(p)
+            with mock.patch.object(M.urllib.request, "urlopen",
+                                   side_effect=fake_urlopen), \
+                 mock.patch.object(M.time, "sleep"):
+                result = client.tag_images([p])
+        self.assertEqual(call_count["n"], 2)
+        self.assertEqual(result.tags, ["x"])
+
+    def test_retry_exhausted_keeps_error(self):
+        """429 重试耗尽后仍抛出与原来一致的 ModelError。"""
+        client = M.OpenAIChatClient({
+            "id": "m", "endpoint": "https://x.test/v1",
+            "api_key": "k", "vision": True,
+            "max_retries": 2, "retry_base": 0,
+        })
+
+        def make_http_error(req=None, timeout=None):
+            err = urllib.error.HTTPError(
+                "https://x.test/v1/chat/completions", 429, "err", {}, None)
+            err.read = lambda: b'{"error":{"message":"rate limited"}}'
+            raise err
+
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "a.jpg"
+            self._real_image(p)
+            with mock.patch.object(M.urllib.request, "urlopen",
+                                   side_effect=make_http_error), \
+                 mock.patch.object(M.time, "sleep"):
+                with self.assertRaises(M.ModelError) as ctx:
+                    client.tag_images([p])
+        self.assertIn("429", str(ctx.exception))
+
+    def test_no_retry_on_400(self):
+        """400 类错误不重试——服务 ID 不存在重试也没用。"""
+        client = M.OpenAIChatClient({
+            "id": "m", "endpoint": "https://x.test/v1",
+            "api_key": "k", "vision": True,
+            "max_retries": 3, "retry_base": 0,
+        })
+        calls = {"n": 0}
+
+        def make_400(req=None, timeout=None):
+            calls["n"] += 1
+            err = urllib.error.HTTPError(
+                "https://x.test/v1/chat/completions", 400, "err", {}, None)
+            err.read = lambda: b'{"error":{"code":"400004"}}'
+            raise err
+
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "a.jpg"
+            self._real_image(p)
+            with mock.patch.object(M.urllib.request, "urlopen",
+                                   side_effect=make_400):
+                with self.assertRaises(M.ModelError):
+                    client.tag_images([p])
+        self.assertEqual(calls["n"], 1)
 
 
 if __name__ == "__main__":

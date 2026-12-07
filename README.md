@@ -160,7 +160,7 @@ python3 -m ai_tag.cli tag --model M --dir ~/Pictures -r --max-size 1024
 python3 -m ai_tag.cli tag --model M --dir ~/Pictures -r --max-size original
 ```
 
-完整参数见 [docs/cli-reference.md](docs/cli-reference.md)。
+完整参数见 [docs/cli-reference.md](docs/cli-reference.md)；按用途分类的命令速查见 [docs/command-reference.md](docs/command-reference.md)。
 
 ### 成本控制：上传前压成缩略图
 

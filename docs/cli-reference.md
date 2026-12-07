@@ -1,5 +1,7 @@
 # CLI 参考
 
+本文专注 `ai_tag` 主命令的完整参数。按用途分类的命令速查（含 XMP 工具、维护脚本与开发环境命令）见 [command-reference.md](command-reference.md)。
+
 两种运行方式等价：
 
 ```bash

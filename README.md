@@ -31,6 +31,8 @@
 - **NAS 直连**：SMB2/3 与 SMB1 双协议栈自动降级，老旧 NAS 也能用
 - **NAS 写入原子化**：先写临时文件再原子替换，断网不会损坏原图
 - **递归扫描**：一条命令扫完整棵目录树，自动跳过 `@eaDir`、`#recycle` 等系统垃圾目录
+- **默认只打标 JPG/JPEG**：`.jpg` `.jpeg` 大小写不敏感，相机源文件默认排除；
+  需要时用 `--include-raw` 显式纳入（本地与 NAS 一致）
 - **实时进度**：总数 / 百分比 / 已完成 / 成功 / 失败 / 剩余 / 预计剩余，同一行刷新
 - **依赖极简**：核心只需 `pillow`（上传前缩放）；SMB 支持是可选的，HTTP 走标准库
 
@@ -159,14 +161,22 @@ python3 -m ai_tag.cli tag --model M --dir ~/Pictures -r --max-size original
 python3 -m ai_tag.cli tag --model M --dir ~/Pictures -r --dry-run
 #   上传尺寸：缩略图，长边 ≤ 1536px
 #   - .../big.jpg  →  缩略图 1536×1152（源 4000×3000），10,897 字节
-#   - .../shot.ARW  →  RAW 解码 1536×1024（源 1600×1067），9,743 字节
+```
+
+**默认只扫描 JPG/JPEG**（`.jpg` `.jpeg`，大小写不敏感）。相机源文件默认跳过，
+扫描后会提示 `已排除 N 个相机源文件…`；要连它们一起打标，加 `--include-raw`：
+
+```bash
+python3 -m ai_tag.cli tag --model M --dir ~/Pictures -r --include-raw --dry-run
+#   - .../shot.ARW  →  RAW 内嵌预览 1536×1024（源 1600×1067），9,743 字节
 ```
 
 **相机 RAW 也能直接打标**：程序会先从 ARW/NEF/CR2 里提取内嵌 JPEG 预览
 （零依赖），找不到再用 rawpy 解码。打标结果写同名 `.xmp` sidecar，
-**原文件一个字节都不改**。
+**原文件一个字节都不改**。`--include-raw` 只追加 RAW，不会把 PNG/TIFF/HEIC 拉进来。
 
-详见 [docs/upload-and-raw.md](docs/upload-and-raw.md)。
+详见 [docs/upload-and-raw.md](docs/upload-and-raw.md) 与
+[docs/cli-reference.md](docs/cli-reference.md)。
 
 ## 作为 AI Agent 的 Skill 使用
 

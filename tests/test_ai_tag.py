@@ -801,19 +801,24 @@ class WritebackTest(unittest.TestCase):
 
 
 class CliScanTest(unittest.TestCase):
-    """CLI 的目录扫描：递归与否、跳过系统垃圾目录、进度显示。"""
+    """CLI 的目录扫描：默认只收 JPG/JPEG、RAW 需显式开启、递归与跳过垃圾目录。"""
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
-        # 根层两张图 + 一张非图片
-        (self.root / "a.jpg").write_bytes(b"a")
-        (self.root / "b.PNG").write_bytes(b"b")
+        # 默认扫描范围：jpg/jpeg 大小写各两个
+        for name in ("a.jpg", "b.JPG", "c.jpeg", "d.JPEG"):
+            (self.root / name).write_bytes(b"jpg")
+        # 默认不扫的位图 + 相机源文件
+        (self.root / "e.PNG").write_bytes(b"png")
+        (self.root / "f.tif").write_bytes(b"tif")
+        (self.root / "shot.ARW").write_bytes(b"raw")
         (self.root / "note.txt").write_text("x", encoding="utf-8")
-        # 子目录里一张
+        # 子目录里一张 jpg + 一张 RAW
         sub = self.root / "2026" / "03"
         sub.mkdir(parents=True)
-        (sub / "c.jpg").write_bytes(b"c")
+        (sub / "g.jpg").write_bytes(b"jpg")
+        (sub / "h.NEF").write_bytes(b"raw")
         # 隐藏文件与 AppleDouble 应被忽略
         (self.root / "._a.jpg").write_bytes(b"meta")
         # 系统垃圾目录应被跳过
@@ -830,16 +835,40 @@ class CliScanTest(unittest.TestCase):
     def _names(self, paths):
         return sorted(Path(p).name for p in paths)
 
+    def test_local_default_only_jpg_jpeg_case_insensitive(self):
+        from ai_tag import cli as CLI
+        got = self._names(CLI._iter_local_images(self.root, False))
+        self.assertEqual(got, ["a.jpg", "b.JPG", "c.jpeg", "d.JPEG"])
+
     def test_local_non_recursive_only_top_level(self):
         from ai_tag import cli as CLI
         got = self._names(CLI._iter_local_images(self.root, False))
-        self.assertEqual(got, ["a.jpg", "b.PNG"])
+        self.assertNotIn("g.jpg", got)   # 子目录的图不在这一层
 
     def test_local_recursive_includes_subdirs(self):
         from ai_tag import cli as CLI
         got = self._names(CLI._iter_local_images(self.root, True))
-        # 子目录的 c.jpg 被收进来；@eaDir / .thumbnails 被跳过；._a.jpg 被忽略
-        self.assertEqual(got, ["a.jpg", "b.PNG", "c.jpg"])
+        # 子目录 g.jpg 收进来；@eaDir / .thumbnails / ._a.jpg 仍被跳过
+        self.assertEqual(got, ["a.jpg", "b.JPG", "c.jpeg", "d.JPEG", "g.jpg"])
+
+    def test_local_default_excludes_raw_and_counts(self):
+        from ai_tag import cli as CLI
+        st = CLI.ScanStats()
+        got = self._names(CLI._iter_local_images(self.root, False, False, st))
+        self.assertNotIn("shot.ARW", got)
+        self.assertEqual(st.raw_skipped, 1)
+        st2 = CLI.ScanStats()
+        list(CLI._iter_local_images(self.root, True, False, st2))
+        self.assertEqual(st2.raw_skipped, 2)   # shot.ARW + h.NEF
+
+    def test_local_include_raw_adds_camera_sources_only(self):
+        from ai_tag import cli as CLI
+        got = self._names(CLI._iter_local_images(self.root, True, True))
+        self.assertEqual(got, ["a.jpg", "b.JPG", "c.jpeg", "d.JPEG",
+                               "g.jpg", "h.NEF", "shot.ARW"])
+        # 开启 RAW 也不扩大到其他位图格式
+        self.assertNotIn("e.PNG", got)
+        self.assertNotIn("f.tif", got)
 
     def test_local_missing_dir_raises(self):
         from ai_tag import cli as CLI
@@ -847,11 +876,12 @@ class CliScanTest(unittest.TestCase):
             list(CLI._iter_local_images(self.root / "nope", False))
 
     def _fake_access(self):
-        """构造一棵远程目录树：根有 2 图 + 1 目录；子目录 1 图；@eaDir 1 图。"""
+        """构造远程目录树：根 1 JPG + 1 PNG + 1 RAW；子目录 1 JPG + 更深 1 RAW。"""
         tree = {
             "photos": [
                 S.RemoteFile("a.jpg", "photos/a.jpg", 1, False),
                 S.RemoteFile("b.png", "photos/b.png", 1, False),
+                S.RemoteFile("z.ARW", "photos/z.ARW", 1, False),
                 S.RemoteFile("2026", "photos/2026", 0, True),
                 S.RemoteFile("@eaDir", "photos/@eaDir", 0, True),
             ],
@@ -873,18 +903,22 @@ class CliScanTest(unittest.TestCase):
     def test_remote_non_recursive_only_top_level(self):
         from ai_tag import cli as CLI
         got = [f.name for f in CLI._iter_remote_images(self._fake_access(), "photos", False)]
-        self.assertEqual(sorted(got), ["a.jpg", "b.png"])
+        self.assertEqual(got, ["a.jpg"])   # PNG 与 RAW 默认都不扫
 
     def test_remote_recursive_walks_subdirs_skips_junk(self):
         from ai_tag import cli as CLI
         got = [f.path for f in CLI._iter_remote_images(self._fake_access(), "photos", True)]
-        self.assertEqual(sorted(got), [
-            "photos/2026/c.jpg",
-            "photos/2026/deep/d.arw",
-            "photos/a.jpg",
-            "photos/b.png",
-        ])
+        self.assertEqual(sorted(got), ["photos/2026/c.jpg", "photos/a.jpg"])
         self.assertNotIn("photos/@eaDir/thumb.jpg", got)
+        self.assertNotIn("photos/z.ARW", got)
+
+    def test_remote_include_raw(self):
+        from ai_tag import cli as CLI
+        got = [f.path for f in CLI._iter_remote_images(self._fake_access(), "photos", True,
+                                                       include_raw=True)]
+        self.assertEqual(sorted(got), ["photos/2026/c.jpg", "photos/2026/deep/d.arw",
+                                       "photos/a.jpg", "photos/z.ARW"])
+        self.assertNotIn("photos/b.png", got)
 
     def test_remote_recursive_reports_scan_progress(self):
         from ai_tag import cli as CLI
@@ -892,7 +926,30 @@ class CliScanTest(unittest.TestCase):
         list(CLI._iter_remote_images(self._fake_access(), "photos", True,
                                      on_scan=lambda n, cur: seen.append((n, cur))))
         self.assertTrue(seen)
-        self.assertEqual(seen[-1], (4, ""))   # 最终回报共 4 张
+        self.assertEqual(seen[-1], (2, ""))   # 最终回报共 2 张（JPG）
+
+
+class ScanFilterTest(unittest.TestCase):
+    """扫描白名单与 --include-raw 参数本身。"""
+
+    def test_default_scan_exts_is_jpg_jpeg_only(self):
+        from ai_tag import cli as CLI
+        self.assertEqual(CLI.DEFAULT_SCAN_EXTS, {".jpg", ".jpeg"})
+
+    def test_scan_exts_adds_raw_only_when_asked(self):
+        from ai_tag import cli as CLI
+        from ai_tag import xmp_tag as X
+        self.assertEqual(CLI.scan_exts(), {".jpg", ".jpeg"})
+        self.assertEqual(CLI.scan_exts(True), {".jpg", ".jpeg"} | X.RAW_EXTS)
+        self.assertNotIn(".png", CLI.scan_exts(True))
+
+    def test_include_raw_flag_parsed(self):
+        from ai_tag import cli as CLI
+        args = CLI.build_parser().parse_args(["tag", "--model", "m", "--dir", ".",
+                                              "--include-raw"])
+        self.assertTrue(args.include_raw)
+        plain = CLI.build_parser().parse_args(["tag", "--model", "m", "--dir", "."])
+        self.assertFalse(plain.include_raw)
 
 
 class ProgressTest(unittest.TestCase):

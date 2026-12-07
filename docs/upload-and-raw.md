@@ -41,6 +41,11 @@
 
 ## 二、RAW：先解码，再上传
 
+> **先说扫描**：目录扫描默认只收 JPG/JPEG，RAW 不会被选中。要处理相机源文件，
+> 必须在 `tag` 命令上加 `--include-raw`。它只追加 RAW，不会把 PNG/TIFF/HEIC 拉进来。
+> 扫描后若跳过了 RAW，命令行会提示数量。详见
+> [cli-reference.md](cli-reference.md#默认扫描范围只打标-jpgjpeg)。
+
 模型不接受 ARW / NEF / CR2 这类相机容器格式，里面是未去马赛克的感光数据。
 所以 RAW 的处理链路是：
 

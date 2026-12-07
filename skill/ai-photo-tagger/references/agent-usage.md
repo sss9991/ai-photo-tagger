@@ -116,11 +116,22 @@ print(f\"共 {d['total']} 张：成功 {d['succeeded']}，失败 {d['failed']}\"
 | `.arw` `.nef` `.cr2` `.cr3` `.dng` | sidecar | 会 |
 | `.heic` `.tif` `.tiff` `.webp` | sidecar | 会 |
 
-## 支持的扩展名
+## 扫描时会选中的扩展名
+
+默认只有 JPG/JPEG（大小写不敏感）：
 
 ```
-.jpg .jpeg .png .arw .nef .cr2 .cr3 .heic .webp .tif .tiff .dng
+.jpg .JPG .jpeg .JPEG
 ```
+
+加 `--include-raw` 后额外选中相机源文件：
+
+```
+.arw .sr2 .cr2 .cr3 .nef .nrw .raf .orf .rw2 .pef .dng .3fr .iiq .rwl .x3f
+```
+
+其余位图（`.png` `.tif` `.tiff` `.heic` `.webp`）程序能处理，但**不默认扫描**；
+需要时先转成 JPG。上面的回写表与扫描白名单是两件事。
 
 递归时自动跳过：
 

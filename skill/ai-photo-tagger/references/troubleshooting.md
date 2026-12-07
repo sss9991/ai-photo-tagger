@@ -19,6 +19,25 @@ python3 "$SKILL_DIR/scripts/ai_tag_cli.py" models -v
 
 `models` 输出里 `key=✓/✗` 直接反映密钥是否就位。全是 `✗` 就别往下查了，先解决 key。
 
+## 只处理了 JPG，RAW 不见了
+
+这是默认行为，不是 bug。目录扫描默认只收 `.jpg` / `.jpeg`（大小写不敏感），
+相机源文件（ARW / NEF / CR2 / CR3 / DNG…）以及其他位图（PNG / TIFF / HEIC / WebP）
+都会被跳过。扫描后会打印：
+
+```
+已排除 N 个相机源文件（ARW/NEF/CR2…）；如需一起打标，加 --include-raw
+```
+
+要连 RAW 一起处理，显式加参数（本地与 NAS 都一样）：
+
+```bash
+python3 "$SKILL_DIR/scripts/ai_tag_cli.py" tag --model M --dir ~/Pictures -r --include-raw
+```
+
+`--include-raw` 只追加 RAW，不会顺带扫描 PNG/TIFF/HEIC。如果目录里全是 RAW，
+不加这个参数会报「没有找到可打标签的图片」并给出同样提示。
+
 配置查找顺序：
 
 ```

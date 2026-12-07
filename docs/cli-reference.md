@@ -108,9 +108,44 @@ python3 -m ai_tag.cli tag --model M --dir ~/Pictures --recursive
 | 参数 | 说明 |
 |---|---|
 | `-r`, `--recursive` | 递归扫描所有子目录。不加时只处理指定目录这一层 |
+| `--include-raw` | 把相机源文件（RAW）也纳入打标范围；默认只扫 JPG/JPEG，源文件一律跳过 |
 | `--dry-run` | 只列出将要处理的文件，不调模型、不写 XMP |
 | `--no-writeback` | 只打标签生成汇总 JSON，不回写照片 |
 | `--overwrite-desc` | 用 AI 描述覆盖已有描述（默认只在描述为空时写） |
+
+### 默认扫描范围：只打标 JPG/JPEG
+
+目录扫描（本地 `--dir` 与 NAS `--remote` 一致）默认**只收 JPG/JPEG**，扩展名大小写不敏感：
+`.jpg`、`.JPG`、`.jpeg`、`.JPEG` 都会处理。以下文件默认一律跳过：
+
+- **相机源文件**：ARW / SR2 / NEF / CR2 / CR3 / RAF / ORF / RW2 / DNG 等全部 RAW 格式
+- **其他位图**：PNG / TIFF / HEIC / WebP 等
+- 隐藏文件与 AppleDouble（`._xxx.jpg`）
+
+```bash
+# 默认：只处理 JPG/JPEG
+python3 -m ai_tag.cli tag --model M --dir ~/Pictures -r
+
+# 需要连相机源文件一起打标时，显式开启
+python3 -m ai_tag.cli tag --model M --dir ~/Pictures -r --include-raw
+```
+
+`--include-raw` 只是在 JPG/JPEG 的基础上**追加 RAW**，不会顺带把 PNG/TIFF/HEIC 拉进来。
+跳过的 RAW 会在扫描后提示数量，例如：
+
+```
+已排除 12 个相机源文件（ARW/NEF/CR2…）；如需一起打标，加 --include-raw
+```
+
+如果目录里全是 RAW、一张 JPG 都没有，会明确提示加 `--include-raw`，而不是只说
+「没有找到可打标签的图片」。
+
+先不联网看会处理哪些文件：
+
+```bash
+python3 -m ai_tag.cli tag --model M --dir ~/Pictures -r --dry-run
+python3 -m ai_tag.cli tag --model M --dir ~/Pictures -r --include-raw --dry-run
+```
 
 ### 上传尺寸（`--max-size`）
 
@@ -141,11 +176,18 @@ python3 -m ai_tag.cli tag --model M --dir ~/Pictures -r --max-size original
 > 参考量级：4000×3000（12MP）的 JPEG 缩到 1536 长边约 1.8MP，
 > 像素数降到约 1/7，输入 token 同比例下降。
 
-### 支持的图片格式
+### 格式支持范围（扫描 vs 处理）
 
-`.jpg` `.jpeg` `.png` `.arw` `.sr2` `.srf` `.cr2` `.cr3` `.nef` `.nrw` `.raf`
-`.orf` `.rw2` `.pef` `.dng` `.3fr` `.iiq` `.rwl` `.x3f` `.heic` `.webp` `.tif` `.tiff`
-（扩展名大小写不敏感）
+**扫描时默认会选中**：`.jpg` `.jpeg`（大小写不敏感）；
+加 `--include-raw` 后额外选中：
+`.arw` `.sr2` `.srf` `.cr2` `.cr3` `.nef` `.nrw` `.raf` `.orf` `.rw2` `.pef`
+`.dng` `.3fr` `.iiq` `.rwl` `.x3f`。
+
+**程序能处理但不默认扫描**：`.png` `.tif` `.tiff` `.heic` `.webp`——
+这些格式要打标，请把文件转成 JPG 后放到待扫描目录。
+
+**回写支持**：JPEG 写内嵌 APP1，PNG 写内嵌 iTXt，RAW 写同名 `.xmp` sidecar，
+HEIC/TIFF/WebP 写同名 `.xmp` sidecar。扫描白名单与回写能力是两件事，别混为一谈。
 
 ### 递归时自动跳过的内容
 

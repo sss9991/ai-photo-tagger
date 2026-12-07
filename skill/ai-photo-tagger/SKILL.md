@@ -7,7 +7,7 @@ description_zh: "用视觉大模型批量给照片打标签，并把关键词、
 description_en: "Batch tag photos with vision LLMs and write the tags back into XMP metadata readable by Lightroom, Bridge and digiKam."
 category: "media"
 author: "Schumi"
-version: "1.1.1"
+version: "1.1.2"
 ---
 
 # AI 照片打标
@@ -126,6 +126,17 @@ python3 "$SKILL_DIR/scripts/ai_tag_cli.py" tag \
 
 输出会列出所有将被处理的文件。**把张数和文件列表摘要给用户看，让他确认后再继续。**
 
+**默认只扫 JPG/JPEG**（`.jpg` `.jpeg`，大小写不敏感），相机源文件默认排除。
+如果用户目录里有 ARW/NEF/CR2 等 RAW 且希望一并处理，必须显式加 `--include-raw`：
+
+```bash
+python3 "$SKILL_DIR/scripts/ai_tag_cli.py" tag \
+  --model vision --dir ~/Pictures/wedding --recursive --include-raw --dry-run
+```
+
+`--include-raw` 只追加 RAW，不会把 PNG/TIFF/HEIC 也拉进来。扫描后若打印
+「已排除 N 个相机源文件」，要先问用户是否需要纳入，再决定是否真跑。
+
 如果张数特别大（比如 > 500），主动提醒费用并建议先小范围试：
 
 ```bash
@@ -220,7 +231,8 @@ python3 "$SKILL_DIR/scripts/ai_tag_cli.py" tag --model vision \
 
 ### 相机 RAW
 
-ARW / NEF / CR2 等可以直接打标，程序会自动提取内嵌 JPEG 预览或解码。
+**默认不扫描 RAW**——`tag` 只收 JPG/JPEG。要处理 ARW / NEF / CR2 等，
+必须在命令里加 `--include-raw`。开启后程序会自动提取内嵌 JPEG 预览或解码。
 **结果写同名 `.xmp` sidecar，原文件不改**。不要向用户承诺「标签写进了 ARW 文件本身」，
 正确说法是「生成了与 ARW 同名的 .xmp 文件，Lightroom/Bridge 会自动读取」。
 

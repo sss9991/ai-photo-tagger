@@ -30,12 +30,14 @@ try:
     from . import models as M
     from . import storage as S
     from . import writeback as W
+    from . import xmp_tag as X
 except ImportError:
     import config as C  # type: ignore
     import dedup as D  # type: ignore
     import models as M  # type: ignore
     import storage as S  # type: ignore
     import writeback as W  # type: ignore
+    import xmp_tag as X  # type: ignore
 
 # 任务状态
 PENDING = "pending"
@@ -169,6 +171,36 @@ def run_task(task: Task, *, progress_cb: Optional[Callable[[Dict[str, Any]], Non
     tmp_dir = Path(cfg.output_dir) / ".tmp" / task.id
     tmp_dir.mkdir(parents=True, exist_ok=True)
 
+    # 同一目录内 JPG/JPEG 的候选索引：RAW 复用同名 JPG 结果时用到。
+    # 每个 run_task 独立一份，避免跨任务缓存到过期状态。
+    jpeg_cache: Dict[Path, Dict[str, List[Path]]] = {}
+
+    def tag_one(i: int, local: Path, img: ImageRef) -> "M.TagResult":
+        """产出单张图的打标结果：优先复用同名 JPG，否则走网络。
+
+        复用条件（全部满足才复用，否则回退网络）：
+          1. 当前是本地相机源文件（RAW）；
+          2. 同目录存在同名 JPG/JPEG（扩展名大小写不敏感）；
+          3. 该 JPG 已打标且结果有效（有 ai/ 标签 + ai:taggedAt）。
+        复用不发起网络请求；结果沿用原 JPG 的标签、描述与模型溯源信息，
+        并通过既有 upload_info 字段标注来源，回写格式保持完全一致。
+        """
+        if _is_local_raw(img):
+            hit = _reusable_result(Path(local), jpeg_cache)
+            if hit is not None:
+                src, res = hit
+                return M.TagResult(
+                    image_path=str(local),
+                    tags=list(res["tags"]),
+                    description=res["description"],
+                    model_id=res["model"],
+                    model_display=res["model_display"],
+                    tagged_at=res["tagged_at"],
+                    upload_info=f"复用同目录 JPG：{src.name}",
+                    raw={"reused_from": str(src)},
+                )
+        return client.tag_images([local], max_edge=max_edge)
+
     def process_one(i: int, img: ImageRef) -> tuple:
         """处理单张图，返回 (rec, failure) 二元组，其中恰有一个非 None。
 
@@ -177,7 +209,7 @@ def run_task(task: Task, *, progress_cb: Optional[Callable[[Dict[str, Any]], Non
         """
         try:
             local = _resolve_local(img, access, tmp_dir, i)
-            result = client.tag_images([local], max_edge=max_edge)
+            result = tag_one(i, local, img)
             rec = asdict(result)
             # 回写 XMP（默认开启；失败不阻断打标签，单独记录）
             if writeback:
@@ -238,47 +270,65 @@ def run_task(task: Task, *, progress_cb: Optional[Callable[[Dict[str, Any]], Non
         if progress_cb:
             progress_cb(task.progress())
 
+    # 处理顺序：先非 RAW，再本地 RAW。这样同批次里同名 JPG 先完成并回写，
+    # 随后处理 RAW 时即可复用刚写入的结果；跨批次复用由磁盘上既有 XMP 提供。
+    # 结果最终按输入索引排序归并，保证顺序与输入一致、不受处理顺序影响。
+    phase_a = [i for i, img in enumerate(task.images) if not _is_local_raw(img)]
+    phase_b = [i for i, img in enumerate(task.images) if _is_local_raw(img)]
+    order = phase_a + phase_b
+    collected: List[tuple] = []   # (index, rec, failure)
+
+    def record(i: int, rec, failure) -> None:
+        collected.append((i, rec, failure))
+        # 即时写入，保证进度回调里的成功/失败计数准确；
+        # 全部结束后再按输入顺序重排（见 finally 之后）。
+        if rec is not None:
+            task.results.append(rec)
+        if failure is not None:
+            task.failures.append(failure)
+        task.done_count += 1
+        task.phase = "done"
+        emit()
+
     try:
         if concurrency == 1:
-            # 串行路径：保持旧版语义（每张先 start 回调，再 done 回调）
-            for i, img in enumerate(task.images):
+            # 串行路径：每张先 start 回调，再 done 回调（语义与旧版一致）
+            for i in order:
+                img = task.images[i]
                 task.current = img.local or img.remote or ""
                 task.phase = "start"
                 emit()
                 rec, failure = process_one(i, img)
-                if rec is not None:
-                    task.results.append(rec)
-                if failure is not None:
-                    task.failures.append(failure)
-                task.done_count += 1
-                task.phase = "done"
-                emit()
+                record(i, rec, failure)
         else:
-            # 并发路径：所有任务提交后立即并发执行；结果按输入顺序归并，
-            # 保证 results / failures 的顺序确定、与串行时一致。
+            # 并发路径：逐阶段提交；阶段内并发，阶段间有序，
+            # 保证处理 RAW 时同批 JPG 已全部回写完成。
             with ThreadPoolExecutor(max_workers=concurrency) as pool:
-                futures = [pool.submit(process_one, i, img)
-                           for i, img in enumerate(task.images)]
-                for (i, img), fut in zip(enumerate(task.images), futures):
-                    task.current = img.local or img.remote or ""
-                    task.phase = "start"
-                    emit()
-                    try:
-                        rec, failure = fut.result()
-                    except Exception as exc:  # noqa: BLE001 兜底，process_one 已捕获
-                        rec, failure = None, {"index": i, "local": img.local,
-                                              "remote": img.remote, "error": str(exc)}
-                    if rec is not None:
-                        task.results.append(rec)
-                    if failure is not None:
-                        task.failures.append(failure)
-                    task.done_count += 1
-                    task.phase = "done"
-                    emit()
+                for phase in (phase_a, phase_b):
+                    if not phase:
+                        continue
+                    futures = [(i, pool.submit(process_one, i, task.images[i]))
+                               for i in phase]
+                    for i, fut in futures:
+                        img = task.images[i]
+                        task.current = img.local or img.remote or ""
+                        task.phase = "start"
+                        emit()
+                        try:
+                            rec, failure = fut.result()
+                        except Exception as exc:  # noqa: BLE001 兜底，process_one 已捕获
+                            rec, failure = None, {"index": i, "local": img.local,
+                                                  "remote": img.remote, "error": str(exc)}
+                        record(i, rec, failure)
     finally:
         # 自己打开的才自己关；调用方传进来的连接由调用方管理
         if access is not None and not borrows_access:
             access.close()
+
+    # 按输入索引归并（两阶段处理会打乱完成顺序，这里恢复成输入顺序）
+    collected.sort(key=lambda item: item[0])
+    task.results = [rec for _, rec, _ in collected if rec is not None]
+    task.failures = [fail for _, _, fail in collected if fail is not None]
 
     task.finished_at = datetime.now().astimezone().isoformat(timespec="seconds")
     task.status = DONE if not task.failures else DONE
@@ -299,6 +349,47 @@ def run_task(task: Task, *, progress_cb: Optional[Callable[[Dict[str, Any]], Non
     Path(task.summary_path).write_text(
         json.dumps(_summary(task), ensure_ascii=False, indent=2), encoding="utf-8")
     return task
+
+
+def _is_local_raw(img: ImageRef) -> bool:
+    """本地图片且扩展名属于相机 RAW。"""
+    return bool(img.local) and Path(img.local).suffix.lower() in X.RAW_EXTS
+
+
+def _jpeg_siblings(raw_path: Path,
+                   cache: Dict[Path, Dict[str, List[Path]]]) -> List[Path]:
+    """同目录下与 raw_path 同名的 JPG/JPEG（扩展名大小写不敏感）。
+
+    以「文件名（不含扩展名）完全相同」为匹配条件，只在当前目录查，不递归。
+    目录内容按目录缓存，避免同一目录里多个 RAW 重复遍历。
+    返回按文件名排序的候选列表（可能为空，也可能同时有 .jpg 与 .jpeg）。
+    """
+    parent = raw_path.parent
+    index = cache.get(parent)
+    if index is None:
+        index = {}
+        try:
+            for f in parent.iterdir():
+                if f.is_file() and f.suffix.lower() in (".jpg", ".jpeg"):
+                    index.setdefault(f.stem, []).append(f)
+        except OSError:
+            pass
+        cache[parent] = index
+    return sorted(index.get(raw_path.stem, []), key=lambda p: p.name.lower())
+
+
+def _reusable_result(raw_path: Path,
+                     cache: Dict[Path, Dict[str, List[Path]]]):
+    """查找可用于复用的同名 JPG 结果。
+
+    逐个候选读取 XMP，返回第一个「已打标且有效」的 (jpg_path, result)。
+    未找到、均未打标、或结果为空/半成品时返回 None——调用方回退网络打标。
+    """
+    for cand in _jpeg_siblings(raw_path, cache):
+        result = W.read_ai_result(cand)
+        if result:
+            return cand, result
+    return None
 
 
 def _resolve_local(img: ImageRef, access: Optional[S.FileAccess],

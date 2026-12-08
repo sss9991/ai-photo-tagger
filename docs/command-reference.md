@@ -20,7 +20,7 @@
 | `python3 -m ai_tag.cli <子命令> [参数]` | `python3 -m ai_tag.cli models` | 推荐方式，仓库根目录运行 | 跨平台 |
 | `python3 ai_tag/cli.py <子命令> [参数]` | `python3 ai_tag/cli.py models` | 直接运行文件 | 跨平台 |
 | `ai-tag <子命令> [参数]` | `ai-tag models` | 包安装后的入口，来自 `pyproject.toml` 的 `[project.scripts]` | 跨平台 |
-| `python3 -m ai_tag.cli --version` | 输出 `ai_tag 1.4.0` | 版本自证，确认跑的是哪一版 | 跨平台 |
+| `python3 -m ai_tag.cli --version` | 输出 `ai_tag 1.5.0` | 版本自证，确认跑的是哪一版 | 跨平台 |
 
 子命令与参数速查：
 
@@ -60,6 +60,9 @@ python3 -m ai_tag.cli tag --model M --remote photos/2026 -r
 python3 -m ai_tag.cli status --dir ~/Pictures -r
 python3 -m ai_tag.cli reindex --dir ~/Pictures -r
 ```
+
+> 处理本地 RAW 时会自动复用同目录同名、已打标的 JPG 结果（不调模型）；
+> 详见 [upload-and-raw.md](upload-and-raw.md#复用同目录同名-jpg-的结果)。
 
 ### 1.2 XMP 工具 `xmp_tag.py`
 

@@ -7,7 +7,7 @@ description_zh: "用视觉大模型批量给照片打标签，并把关键词、
 description_en: "Batch tag photos with vision LLMs and write the tags back into XMP metadata readable by Lightroom, Bridge and digiKam."
 category: "media"
 author: "Schumi"
-version: "1.4.0"
+version: "1.5.0"
 ---
 
 # AI 照片打标
@@ -158,6 +158,11 @@ python3 "$SKILL_DIR/scripts/ai_tag_cli.py" tag \
 ```
 
 扫描后若打印「已排除 N 个相机源文件」，要先问用户是否需要纳入，再决定是否真跑。
+
+**RAW 复用同名 JPG**：处理 ARW 等源文件时，程序会先查同目录同名 JPG/JPEG。
+若该 JPG 已打标且结果有效，直接用它的标签、描述与模型溯源写入 RAW，**不调用模型**；
+未找到 / 未打标 / 半成品 / 空结果时才回退网络打标。同批次内 JPG 也会先于 RAW 处理。
+这能省下大量重复费用，遇到「同目录同时有 JPG 和 ARW」时应主动说明这一点。
 
 如果张数特别大（比如 > 500），主动提醒费用并建议先小范围试：
 

@@ -232,6 +232,22 @@ python3 -m ai_tag.cli tag --model M --dir ~/Pictures -r --include-tagged --dry-r
 
 详细维护流程见 [dedup-and-state.md](dedup-and-state.md)。
 
+### RAW 复用同名 JPG 结果
+
+处理相机源文件（RAW）时，会先查**同目录同名**的 JPG/JPEG（扩展名大小写不敏感）。
+若该 JPG 已打标且结果有效（有 `ai/` 标签 + `ai:taggedAt`），直接复用其标签、描述与
+模型溯源写入 RAW，**不发起网络请求**。未找到、未打标、半成品或空结果时回退正常网络打标。
+
+```bash
+# 同目录已有 DSC001.JPG（已打标），处理 DSC001.ARW 时会自动复用
+python3 -m ai_tag.cli tag --model M --dir ~/Pictures/shoot -r --raw-only
+```
+
+复用在**同一批次内也生效**：一批同时含 JPG 与 RAW 时，先处理 JPG 再处理 RAW。
+最终结果仍按输入顺序排列。NAS 远程 RAW 不做此复用，只对本地文件生效。
+
+详见 [upload-and-raw.md](upload-and-raw.md#复用同目录同名-jpg-的结果)。
+
 ### 上传尺寸（`--max-size`）
 
 视觉模型按像素计费，原图直传很贵。默认会先把图片缩到长边 1536 再上传。

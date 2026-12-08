@@ -1868,5 +1868,185 @@ class RawOnlyTest(unittest.TestCase):
              ".orf", ".rw2", ".pef", ".dng", ".3fr", ".iiq", ".rwl", ".x3f"}))
 
 
+class RawReuseTest(unittest.TestCase):
+    """RAW 复用同目录同名 JPG 的打标结果。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.cfg = C.Config()
+        self.cfg.output_dir = str(self.root / "out")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _jpeg(self, name="DSC001.JPG"):
+        from PIL import Image
+        p = self.root / name
+        Image.new("RGB", (48, 48), (30, 60, 90)).save(p, format="JPEG")
+        return p
+
+    def _write_tags(self, jpg, tags, desc="", model="m1", display="M1",
+                    tagged_at="2026-12-08T10:00:00+08:00"):
+        r = M.TagResult(image_path=str(jpg), tags=list(tags), description=desc,
+                        model_id=model, model_display=display, tagged_at=tagged_at)
+        WB.apply_result(r, T.ImageRef(local=str(jpg)))
+
+    def _arw(self, name="DSC001.ARW"):
+        p = self.root / name
+        p.write_bytes(b"fake raw payload")   # 复用路径不解码原文件
+        return p
+
+    @staticmethod
+    def _factory(record=None, tags=("网络",), fail=False):
+        def factory(model_id, _cfg):
+            c = mock.MagicMock()
+
+            def tag(images, **kw):
+                if record is not None:
+                    record.append(str(images[0]))
+                if fail:
+                    raise AssertionError("不应发起网络打标")
+                return M.TagResult(image_path=str(images[0]), tags=list(tags),
+                                   description="网络描述", model_id=model_id,
+                                   model_display="net",
+                                   tagged_at="2026-12-08T11:00:00+08:00")
+            c.tag_images.side_effect = tag
+            return c
+        return factory
+
+    def test_reuse_tagged_jpeg_without_network(self):
+        jpg = self._jpeg()
+        self._write_tags(jpg, ["风景", "户外"], desc="草坪婚礼")
+        arw = self._arw()
+        task = T.create_task("example", [T.ImageRef(local=str(arw))])
+        calls = []
+        with mock.patch.object(M, "client_for",
+                               side_effect=self._factory(record=calls, fail=True)):
+            T.run_task(task, cfg=self.cfg)
+        self.assertEqual(calls, [])                       # 未发起网络请求
+        rec = task.results[0]
+        self.assertEqual(rec["tags"], ["风景", "户外"])
+        self.assertEqual(rec["description"], "草坪婚礼")
+        self.assertIn("复用同目录 JPG", rec["upload_info"])
+        self.assertEqual(rec["model_id"], "m1")
+
+    def test_reuse_writes_sidecar_to_raw(self):
+        jpg = self._jpeg()
+        self._write_tags(jpg, ["猫"])
+        arw = self._arw()
+        task = T.create_task("example", [T.ImageRef(local=str(arw))])
+        with mock.patch.object(M, "client_for",
+                               side_effect=self._factory(fail=True)):
+            T.run_task(task, cfg=self.cfg)
+        self.assertTrue((self.root / "DSC001.xmp").exists())   # RAW 落 sidecar
+        self.assertEqual(arw.read_bytes(), b"fake raw payload")  # 原文件未改
+        status = D.read_ai_status(arw)
+        self.assertTrue(status.tagged)
+        self.assertEqual(status.model, "m1")
+
+    def test_extension_case_insensitive(self):
+        """同名的 .jpeg / .JPG 等大小写形式都能匹配。"""
+        for name in ("DSC001.jpeg", "DSC002.JPG", "DSC003.Jpg"):
+            jpg = self._jpeg(name)
+            self._write_tags(jpg, ["t"])
+            arw = self._arw(name.rsplit(".", 1)[0] + ".ARW")
+            task = T.create_task("example", [T.ImageRef(local=str(arw))])
+            calls = []
+            with mock.patch.object(M, "client_for",
+                                   side_effect=self._factory(record=calls, fail=True)):
+                T.run_task(task, cfg=self.cfg)
+            self.assertEqual(calls, [], f"{name} 应被复用")
+            self.assertEqual(task.results[0]["tags"], ["t"])
+
+    def test_fallback_when_jpeg_untagged(self):
+        self._jpeg()          # 有 JPG 但没有打标
+        arw = self._arw()
+        task = T.create_task("example", [T.ImageRef(local=str(arw))])
+        calls = []
+        with mock.patch.object(M, "client_for",
+                               side_effect=self._factory(record=calls, tags=("网络",))):
+            T.run_task(task, cfg=self.cfg)
+        self.assertEqual(len(calls), 1)                   # 回退网络
+        self.assertEqual(task.results[0]["tags"], ["网络"])
+
+    def test_fallback_when_jpeg_partial(self):
+        """半成品（有标签无 taggedAt）不算有效，回退网络。"""
+        jpg = self._jpeg()
+        self._write_tags(jpg, ["半成品"], tagged_at="")
+        arw = self._arw()
+        task = T.create_task("example", [T.ImageRef(local=str(arw))])
+        calls = []
+        with mock.patch.object(M, "client_for",
+                               side_effect=self._factory(record=calls, tags=("网络",))):
+            T.run_task(task, cfg=self.cfg)
+        self.assertEqual(len(calls), 1)
+
+    def test_fallback_when_no_sibling(self):
+        arw = self._arw()
+        task = T.create_task("example", [T.ImageRef(local=str(arw))])
+        calls = []
+        with mock.patch.object(M, "client_for",
+                               side_effect=self._factory(record=calls, tags=("网络",))):
+            T.run_task(task, cfg=self.cfg)
+        self.assertEqual(len(calls), 1)
+
+    def test_no_reuse_for_different_stem(self):
+        jpg = self._jpeg("DSC999.JPG")
+        self._write_tags(jpg, ["别的图"])
+        arw = self._arw("DSC001.ARW")     # 文件名不同
+        task = T.create_task("example", [T.ImageRef(local=str(arw))])
+        calls = []
+        with mock.patch.object(M, "client_for",
+                               side_effect=self._factory(record=calls, tags=("网络",))):
+            T.run_task(task, cfg=self.cfg)
+        self.assertEqual(len(calls), 1)
+
+    def test_same_batch_jpeg_processed_before_raw(self):
+        """同批次里 ARW 在输入中排在前，也应先打 JPG 再复用其刚写入的结果。"""
+        jpg = self._jpeg()
+        arw = self._arw()
+        task = T.create_task("example", [T.ImageRef(local=str(arw)),
+                                         T.ImageRef(local=str(jpg))])
+        calls = []
+        with mock.patch.object(M, "client_for",
+                               side_effect=self._factory(record=calls, tags=("同批",))):
+            T.run_task(task, cfg=self.cfg)
+        # JPG 走网络一次；ARW 复用，不再调用
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(Path(calls[0]).name, "DSC001.JPG")
+        # 结果仍按输入顺序：ARW 在前
+        self.assertTrue(task.results[0]["image_path"].endswith("DSC001.ARW"))
+        self.assertEqual(task.results[0]["tags"], ["同批"])
+
+    def test_reused_raw_keeps_input_order(self):
+        """两阶段处理不改变 results 的输入顺序。"""
+        jpg = self._jpeg()
+        self._write_tags(jpg, ["复用"])
+        arw = self._arw()
+        other = self._jpeg("DSC002.JPG")
+        task = T.create_task("example", [
+            T.ImageRef(local=str(arw)),
+            T.ImageRef(local=str(other)),
+            T.ImageRef(local=str(jpg)),
+        ])
+        with mock.patch.object(M, "client_for",
+                               side_effect=self._factory(tags=("网络",))):
+            T.run_task(task, cfg=self.cfg)
+        names = [Path(r["image_path"]).name for r in task.results]
+        self.assertEqual(names, ["DSC001.ARW", "DSC002.JPG", "DSC001.JPG"])
+
+    def test_read_ai_result_invalid_cases(self):
+        """writeback.read_ai_result 对未打标/半成品返回 None。"""
+        jpg = self._jpeg()
+        self.assertIsNone(WB.read_ai_result(jpg))
+        self._write_tags(jpg, ["x"], tagged_at="")
+        self.assertIsNone(WB.read_ai_result(jpg))
+        self._write_tags(jpg, ["x"])
+        got = WB.read_ai_result(jpg)
+        self.assertIsNotNone(got)
+        self.assertEqual(got["tags"], ["x"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -71,6 +71,35 @@ def read_ai_meta(root: Any) -> dict:
     }
 
 
+def read_ai_result(path: Any) -> Optional[dict]:
+    """读取一张图已写入的 AI 打标结果，用于同名文件（如 ARW 复用 JPG）复用。
+
+    只有在「存在 ai/ 前缀标签」且「ai:taggedAt 非空」时才算有效结果——
+    与 dedup 的已打标判定一致；半成品（只有其一）或空结果一律返回 None，
+    调用方据此回退到正常网络打标。
+
+    返回字段与 TagResult 对齐：tags / description / model / model_display / tagged_at。
+    """
+    p = Path(path)
+    try:
+        tree, keywords, desc = X.read_image_xmp(p)
+    except (OSError, ValueError):
+        return None
+    ai_tags = [k[len(X.AI_PREFIX):] for k in keywords if k.startswith(X.AI_PREFIX)]
+    ai_tags = [t.strip() for t in ai_tags if t.strip()]
+    meta = read_ai_meta(tree) if tree is not None else {}
+    tagged_at = str(meta.get("taggedAt") or "")
+    if not ai_tags or not tagged_at:
+        return None
+    return {
+        "tags": ai_tags,
+        "description": (desc or "").strip(),
+        "model": str(meta.get("model") or ""),
+        "model_display": str(meta.get("modelDisplay") or ""),
+        "tagged_at": tagged_at,
+    }
+
+
 def apply_result(result: "TagResult", img: "ImageRef", *,
                  access: Optional[Any] = None,
                  overwrite_desc: bool = False,

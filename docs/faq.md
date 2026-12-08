@@ -192,6 +192,13 @@ exiftool -XMP-dc:Subject-=ai/婚礼 photo.jpg
 
 这条路线需要自己做，程序没内置 RAW→JPEG 转换（避免引入 ImageMagick / dcraw 这类重依赖）。
 
+### ARW 打标很快、好像没调模型？
+
+这是**复用同名 JPG 结果**。处理 RAW 时会先找同目录同名 JPG/JPEG，若它已打标且结果有效
+（有 `ai/` 标签 + `ai:taggedAt`），直接复用其标签与描述写入 RAW，不发起网络请求。
+这是有意为之，省费用。若想强制重新调模型，可先清掉 JPG 的 AI 标签，或把 JPG 移出目录。
+结果里的 `upload_info` 会显示「复用同目录 JPG：xxx.jpg」，可据此确认。
+
 ### 打标请求失败会自动重试吗
 
 会。**任何非 HTTP 200 的响应都视为失败并自动重试**，默认首次失败后「额外再试 2 次」

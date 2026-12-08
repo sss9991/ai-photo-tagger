@@ -229,19 +229,64 @@ def read_xmp(path: Path) -> Tuple[Optional[ET.Element], List[str], str]:
     return root, kws, desc
 
 
+def same_stem_neighbours(img: Path) -> List[Path]:
+    """同目录下与本文件**同名不同扩展名**的图片（不含自己）。
+
+    用于识别「共享 sidecar」冲突：`DSC001.ARW` 与 `DSC001.JPG` 的 sidecar
+    都是 `DSC001.xmp`，一张图的标签会串到另一张图上。只查一层目录，
+    不递归，扩展名大小写不敏感。
+    """
+    try:
+        names = list(img.parent.iterdir())
+    except OSError:
+        return []
+    me = img.name.lower()
+    out = []
+    for f in names:
+        if f.name.lower() == me or f.suffix.lower() not in IMAGE_EXTS:
+            continue
+        if f.stem.lower() == img.stem.lower():
+            out.append(f)
+    return sorted(out, key=lambda p: p.name.lower())
+
+
+def has_shared_sidecar(img: Path) -> bool:
+    """该文件的 sidecar 是否同时属于另一张同名图片（冲突）。
+
+    RAW 与同名 JPG 并存时，`DSC001.xmp` 到底描述谁并不明确；多数软件
+    （Bridge / Lightroom / darktable）按 RAW 优先，把 sidecar 当作 RAW 的。
+    """
+    if img.suffix.lower() not in (".jpg", ".jpeg", ".png"):
+        return False
+    return bool(same_stem_neighbours(img))
+
+
 def read_image_xmp(img: Path) -> Tuple[Optional[ET.Element], List[str], str]:
     """
-    读一张图的标签：优先同名 sidecar，没有再读文件内嵌 XMP。
-    返回 (树, 关键词, 描述)。
+    读一张图的标签。返回 (树, 关键词, 描述)。
+
+    读取优先级按「这个 sidecar 到底属于谁」区分：
+
+    - RAW/TIFF 等非内嵌格式：只读同名 sidecar（同扩展名，多版本并存）；
+    - JPEG/PNG：默认优先 sidecar，便于兼容 Bridge 另存的 sidecar；
+      **但同目录存在同名不同扩展名的图片（如 DSC001.ARW）时不读 sidecar** ——
+      那个 `.xmp` 属于 RAW，读了会把 RAW 的标签算到 JPG 头上，反过来 JPG
+      回写（两处都写）还会覆盖 RAW 的标签。
     """
     sc = sidecar_path(img)
-    if sc.exists():
+    embedded_ok = img.suffix.lower() in (".jpg", ".jpeg", ".png")
+    if sc.exists() and not has_shared_sidecar(img):
         tree, kws, desc = read_xmp(sc)
         if tree is not None:
             return tree, kws, desc
-    if img.suffix.lower() in (".jpg", ".jpeg", ".png"):
+    if embedded_ok:
         return read_xmp(img)
     return None, [], ""
+
+
+def _tmp_beside(path: Path) -> Path:
+    """同目录临时文件名。以 . 开头保证不会被当成照片扫进来。"""
+    return path.with_name(f".{path.name}.tmp")
 
 
 def write_xmp(path: Path, root: ET.Element) -> None:
@@ -273,9 +318,14 @@ def metadata_targets(img: Path) -> List[Path]:
     JPEG 没有 sidecar 时写内嵌 APP1；已有 sidecar 时两处都写。
     这是为了消除「从 sidecar 读、只写 JPEG」造成的分叉：不同软件对 JPEG
     的 sidecar 优先级并不一致，两处一致才不会出现 Bridge 仍显示旧标签。
+
+    例外：同目录存在同名 RAW 时，那个 `.xmp` 属于 RAW，JPEG **只写内嵌**，
+    否则会把 RAW 的标签冲掉（也会把 RAW 的拍摄/描述字段改成 JPG 的）。
     """
     sc = sidecar_path(img)
     if img.suffix.lower() in (".jpg", ".jpeg"):
+        if has_shared_sidecar(img):
+            return [img]
         return [img, sc] if sc.exists() else [img]
     if img.suffix.lower() == ".png":
         # Adobe 对 PNG 读内嵌 iTXt，不读 sidecar；只写内嵌，避免产生没人认领的 .xmp
@@ -326,6 +376,10 @@ def write_image_xmp(img: Path, root: ET.Element) -> List[str]:
 
     返回实际写入位置说明。任何一步失败都会恢复原文件/原 sidecar，
     不留下半套新元数据。JPEG 备份只在函数运行期间存在，成功后删除。
+
+    只改元数据载体，不做任何会连带改动**其它图片文件**的操作：同目录同名
+    的邻居（如 DSC001.ARW 之于 DSC001.JPG）不参与备份、不参与回滚，也不会
+    被写入或替换。
     """
     import datetime as _dt
     import tempfile
@@ -346,13 +400,14 @@ def write_image_xmp(img: Path, root: ET.Element) -> List[str]:
     jpeg_original_mode = None
     try:
         if img in targets:
-            # 备份在同目录，保证失败恢复时仍然是同一文件系统上的原子替换
+            # 备份在同目录，保证失败恢复时仍然是同一文件系统上的原子替换。
+            # 注意：备份的是**当前这张图本身**，不是任何同名邻居。
+            jpeg_original_mode = img.stat().st_mode
             fd, name = tempfile.mkstemp(prefix="." + img.name + ".photo-backup-",
                                         dir=str(img.parent))
-            os.close(fd)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(img.read_bytes())
             backup = Path(name)
-            shutil.copy2(img, backup)
-            jpeg_original_mode = img.stat().st_mode
 
         for target in targets:
             if target.suffix.lower() in (".jpg", ".jpeg"):
@@ -387,11 +442,15 @@ def write_image_xmp(img: Path, root: ET.Element) -> List[str]:
             return str(t)
         return [_where(t) for t in targets]
     except Exception:
-        # 回滚：JPEG 恢复原字节；sidecar 原来有就恢复，原来没有就删除新建的。
+        # 回滚：本图恢复原字节；本图 sidecar 原来有就恢复，原来没有就删除新建的。
         if backup is not None and backup.exists():
             os.replace(backup, img)
+            backup = None      # 已被移走，别在 finally 里再删（会删掉刚恢复的原图）
             if jpeg_original_mode is not None:
-                os.chmod(img, jpeg_original_mode)
+                try:
+                    os.chmod(img, jpeg_original_mode)
+                except OSError:
+                    pass
         if sidecar_before is None:
             old_sidecar.unlink(missing_ok=True)
         else:
@@ -645,7 +704,7 @@ def embed_xmp_in_png(path: Path, packet: str) -> None:
         new_block += struct.pack(">I", zlib.crc32(b"iTXt" + seg) & 0xFFFFFFFF)
         out = bytearray(data[:ihdr_end] + new_block + data[ihdr_end:])
 
-    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp = _tmp_beside(path)
     tmp.write_bytes(bytes(out))
 
     # 自检
@@ -743,7 +802,7 @@ def embed_xmp_in_jpeg(path: Path, packet: str) -> None:
         out += data[start:end]
     out += data[scan_start:]            # SOS + 压缩数据 + EOI
 
-    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp = _tmp_beside(path)
     tmp.write_bytes(bytes(out))
 
     # 自检 1：段结构

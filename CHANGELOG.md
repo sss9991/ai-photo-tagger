@@ -2,6 +2,36 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.5.1] - 2026-12-08
+
+修复 RAW 与同名 JPG 并存时**共用同一个 sidecar** 导致的数据损坏。
+
+`Path.with_suffix(".xmp")` 让 `DSC001.ARW` 与 `DSC001.JPG` 指向同一个
+`DSC001.xmp`。旧逻辑下 JPG 会把这个 sidecar 当成自己的标签来读，回写时
+又「两处都写」，于是 JPG 的 AI 标签、模型溯源、MetadataDate 会覆盖 RAW 的。
+
+### 修复
+
+- **JPG/PNG 不再把同名 RAW 的 sidecar 当作自己的标签**（`read_image_xmp`）：
+  同目录存在同名不同扩展名的图片时，JPG/PNG 只读自身内嵌 XMP。这同时修掉了
+  「只给 RAW 打过标 → 同名 JPG 被判成已打标而跳过」的漏打标问题。
+- **JPG 回写不再写共享 sidecar**（`metadata_targets`）：同名 RAW 存在时 JPG 只写
+  内嵌 APP1；没有同名 RAW 时仍按原规则「有 sidecar 就两处都写」。
+- **复用只认 JPG 自己的 XMP**（`read_ai_result(own_only=True)`）：避免把 RAW 自己的
+  sidecar 当成「同名 JPG 已打标」而复用，并把 RAW 记成 tagged 后永久跳过。
+- **回写后校验按自身载体回读**（`writeback.read_own_xmp`）：JPG/PNG 读内嵌，
+  RAW 读自己的 sidecar，不再被邻居的标签掩盖。
+- **回滚路径避免误删原图**：恢复备份后把 `backup` 置空，防止 `finally` 再删。
+- **临时文件命名**：JPEG/PNG 写入临时文件改为 `.DSC001.JPG.tmp`（原为
+  `DSC001.tmp`，与同名其它类型的临时文件撞名，且不以 `.` 开头）。
+
+### 说明
+
+- 行为不变项：RAW 仍然只写 sidecar、原文件一个字节不碰；没有同名邻居的 JPG 回写
+  规则、复用规则、扫描规则均不变。
+- 新增 12 项测试（共享 sidecar 隔离、复用不被自读污染、索引不被误标、RAW 的
+  mtime/ctime/inode/权限不变、临时文件命名）；共 151 项通过。
+
 ## [1.5.0] - 2026-12-08
 
 相机源文件打标支持复用同目录同名 JPG 的结果，避免重复调用模型。

@@ -25,6 +25,8 @@
 ## 特性
 
 - **写回照片本身**：JPEG 写内嵌 APP1，PNG 写内嵌 iTXt，RAW 只写同名 `.xmp` sidecar（原文件一字节不动）
+- **同名 JPG / RAW 互不干扰**：两者的 sidecar 是同一个文件，JPG 只写内嵌、只读内嵌，
+  不会覆盖 RAW 的标签，RAW 的修改时间也保持不变
 - **不污染人工标签**：AI 标签统一加 `ai/` 前缀，重跑幂等，不会重复累积
 - **可溯源**：XMP 里记录 `ai:model` / `ai:modelDisplay` / `ai:taggedAt`
 - **模型无关**：任何 OpenAI 兼容 `/chat/completions` 的视觉模型都能接，换个 `endpoint` 就行

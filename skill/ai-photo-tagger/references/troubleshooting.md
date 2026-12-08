@@ -209,6 +209,20 @@ ls photo.xmp           # sidecar 在这里
 exiftool -XMP-dc:Subject photo.xmp
 ```
 
+### 同目录有同名 JPG 时，RAW 没生成 .xmp
+
+先看命令行输出里有没有「跳过 N 张：已打标」。同名 JPG 存在时共用 `photo.xmp`，
+该 RAW 可能早就被判为已打标而跳过；加 `--include-tagged` 可强制重打。
+
+再确认 `.xmp` 确实不在目录里（不要只看 `ls -t` 排序——RAW 的修改时间是拍摄时间）：
+
+```bash
+ls -la photo.ARW photo.xmp
+```
+
+如果确认是 v1.5.0 且现象是「给 JPG 打标后 RAW 的标签变了 / RAW 时间戳变了」，
+升级到 v1.5.1：该版本起 JPG 只读写内嵌 XMP，不再动同名的 `photo.xmp`。
+
 ### 写了但 Lightroom 看不到
 
 1. 先用 exiftool 确认标签真在文件里

@@ -199,6 +199,35 @@ exiftool -XMP-dc:Subject-=ai/婚礼 photo.jpg
 这是有意为之，省费用。若想强制重新调模型，可先清掉 JPG 的 AI 标签，或把 JPG 移出目录。
 结果里的 `upload_info` 会显示「复用同目录 JPG：xxx.jpg」，可据此确认。
 
+### 有同名 JPG 时，ARW 打完标没看到 `.xmp`？
+
+先确认是不是下面这几种情况（v1.5.1 起均为正确行为）：
+
+1. **`.xmp` 写成功了但你用的是「按修改时间排序」**：RAW 的 `DSC001.xmp` 是新建的，
+   而 RAW 原文件的修改时间是拍摄时间——排序看着像「只有 JPG 变了」。
+   直接 `ls -la` 看目录里有没有 `DSC001.xmp`。
+2. **ARW 被判定为「已打标」而跳过**：看命令行输出里的「跳过 N 张：已打标」。
+   加 `--include-tagged` 可强制重打。
+3. **给 JPG 打标不会写 `DSC001.xmp`**：那个 sidecar 属于同名 RAW。JPG 只写内嵌 APP1。
+
+反之，如果你怀疑的正是「RAW 的修改时间被改了」——请参考下一条。
+
+### RAW 源文件的修改时间会被打标改掉吗？
+
+不该。RAW 只写同名 sidecar，原文件字节、mtime、ctime、inode、权限都不变。
+可以这样自查：
+
+```bash
+stat -c '%n  mtime=%y  ctime=%z  inode=%i' DSC001.ARW    # Linux
+stat -f '%N  mtime=%Sm  inode=%i' DSC001.ARW             # macOS
+```
+
+只有 `.jpg` `.jpeg` `.png` 会因为内嵌 XMP 重写文件而改变自身修改时间。
+
+**v1.5.0 的已知问题（v1.5.1 已修）**：JPG 与 RAW 同名时 `DSC001.xmp` 是共享的，
+给 JPG 打标会两处都写，从而覆盖 RAW 的标签，并在部分场景下连带改动 RAW 的元数据
+外观（表现为「RAW 的标签/时间不对」）。升级到 v1.5.1 即可。
+
 ### 打标请求失败会自动重试吗
 
 会。**任何非 HTTP 200 的响应都视为失败并自动重试**，默认首次失败后「额外再试 2 次」

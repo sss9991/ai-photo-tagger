@@ -101,6 +101,8 @@ DSC001.ARW  ← 处理时复用 JPG 结果，写 DSC001.xmp，不调模型
   刚写入的结果。最终结果仍按输入顺序排列。
 - **只对本地 RAW 生效**：NAS 远程 RAW 无法读本地 JPG，走网络。
 - **文件名必须完全相同**（不含扩展名）：`DSC001.ARW` 不会去匹配 `DSC002.JPG`。
+- **只认 JPG 自己的内嵌 XMP**：JPG 与 RAW 同名时共用 `DSC001.xmp`，复用判定
+  **不会**把这个 sidecar 当成 JPG 的结果——否则「RAW 复用自己」会掩盖真正的缺标签。
 - **原文件不变**：复用只是跳过推理，回写仍按上表写 sidecar（RAW）/ 内嵌（JPG）。
 
 ## 三、回写：永远指向原始文件
@@ -126,6 +128,26 @@ DSC00301.xmp          ← 新建，含 dc:subject / dc:description / ai:model / 
 ```
 
 Lightroom、Adobe Bridge、digiKam 都按同一约定读取 sidecar，导入时标签自动出现。
+
+### 同名 JPG 与 RAW 共用同一个 `.xmp`
+
+`DSC001.ARW` 和 `DSC001.JPG` 的 sidecar 都算作 `DSC001.xmp`——**同一个文件**。
+所以这里有一条硬规则：
+
+| 场景 | 行为 |
+|---|---|
+| 处理 RAW（`DSC001.ARW`） | 写 `DSC001.xmp`，`DSC001.JPG` 一个字节都不碰 |
+| 处理 JPG，**同目录有同名 RAW** | 只写 JPG 内嵌 APP1，**不写** `DSC001.xmp`（那个属于 RAW） |
+| 处理 JPG，**没有同名 RAW** | 有 sidecar 则两处都写（原来规则） |
+| 判断 JPG「是否已打标」 | 只看 JPG 内嵌，**不读** `DSC001.xmp` |
+
+否则会出现两种反向事故：
+
+- 只给 RAW 打过标时，JPG 因为「读到 sidecar 有 AI 标签」被判定为已打标而**被跳过**；
+- 给 JPG 打标时把 sidecar 覆盖掉，**RAW 的标签凭空消失**。
+
+> 注意：JPG 内嵌 XMP 必须重写整个文件，所以 JPG 自身的修改时间会变——
+> 这是无法避免的。除非 JPG 与 RAW 同名，RAW 的修改时间在任何情况下都不应改变。
 
 ### 一条容易踩的坑
 

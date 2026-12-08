@@ -386,7 +386,9 @@ def _reusable_result(raw_path: Path,
     未找到、均未打标、或结果为空/半成品时返回 None——调用方回退网络打标。
     """
     for cand in _jpeg_siblings(raw_path, cache):
-        result = W.read_ai_result(cand)
+        # 只认 JPG 自己的 XMP。若同目录那张 .xmp 实际属于 RAW（共享 sidecar），
+        # 读它等于把 RAW 自己的结果「复用」给自己，会掩盖真正缺标签的情况。
+        result = W.read_ai_result(cand, own_only=True)
         if result:
             return cand, result
     return None

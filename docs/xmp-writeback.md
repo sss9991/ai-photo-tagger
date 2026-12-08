@@ -26,6 +26,18 @@ http://ns.adobe.com/xap/1.0/\x00 + <x:xmpmeta>...</x:xmpmeta>
 
 - 无 sidecar：写内嵌
 - 已有 sidecar（`.xmp` 文件）：**两处都写**，避免同一个文件存在两份互相矛盾的元数据
+- **同目录存在同名 RAW（如 `DSC001.ARW`）：只写内嵌**，因为 `DSC001.xmp` 属于 RAW
+
+最后一条是为了处理「同名文件共享 sidecar」。`Path.with_suffix(".xmp")` 不带扩展名，
+`DSC001.JPG` 和 `DSC001.ARW` 算出来是同一个 `DSC001.xmp`。此时：
+
+| 操作 | 行为 |
+|---|---|
+| 读 JPG 的标签 | 只看内嵌 APP1，**不读** `DSC001.xmp` |
+| 写 JPG 的标签 | 只写内嵌 APP1，**不写** `DSC001.xmp` |
+| 读/写 ARW 的标签 | 只读写 `DSC001.xmp`，不碰 `DSC001.JPG` |
+
+否则会给 JPG 打标时把 RAW 的标签冲掉，也会让「只打过 RAW」的 JPG 被误判为已打标。
 
 ### PNG —— 内嵌 iTXt
 

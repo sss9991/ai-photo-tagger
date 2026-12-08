@@ -164,17 +164,28 @@ pending ──► running ──► done
 
 | 函数 | 作用 |
 |---|---|
-| `read_image_xmp(path)` | 读出现有 XMP |
+| `read_image_xmp(path)` | 读出现有 XMP（按 sidecar 归属决定是否读 sidecar） |
 | `write_image_xmp(path, ...)` | 写入并回读校验 |
 | `metadata_targets(path)` | 决定这张图该往哪写（内嵌？sidecar？都写？） |
+| `has_shared_sidecar(path)` | 该图的 sidecar 是否同时属于同名 RAW（共享冲突） |
 
 `metadata_targets` 是格式差异的唯一判定点：
 
 ```python
 PNG  → [内嵌 iTXt]
-JPEG → [内嵌]  或  [内嵌, sidecar]
+JPEG → [内嵌]  或  [内嵌, sidecar]   # 同名 RAW 存在时只写内嵌
 RAW  → [sidecar]
 ```
+
+**共享 sidecar 是这条链路唯一的风险点**：`Path.with_suffix(".xmp")` 让
+`DSC001.ARW` 和 `DSC001.JPG` 指向同一个 `DSC001.xmp`。因此：
+
+- 「读」：JPG/PNG 在同名邻居存在时只读内嵌，避免把邻居的标签算成自己的；
+- 「写」：JPG 在同名 RAW 存在时只写内嵌，避免覆盖 RAW 的 sidecar；
+- 「校验」：按图片自身载体回读（`writeback.read_own_xmp`），不被邻居掩盖；
+- 「复用」：只认 JPG 自己的内嵌 XMP（`read_ai_result(own_only=True)`）。
+
+RAW 原文件在整个流程中字节不变：备份与回滚只针对「当前这张图」，不碰任何同名邻居。
 
 ## 并发模型
 

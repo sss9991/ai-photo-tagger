@@ -71,18 +71,24 @@ def read_ai_meta(root: Any) -> dict:
     }
 
 
-def read_ai_result(path: Any) -> Optional[dict]:
+def read_ai_result(path: Any, own_only: bool = False) -> Optional[dict]:
     """读取一张图已写入的 AI 打标结果，用于同名文件（如 ARW 复用 JPG）复用。
 
     只有在「存在 ai/ 前缀标签」且「ai:taggedAt 非空」时才算有效结果——
     与 dedup 的已打标判定一致；半成品（只有其一）或空结果一律返回 None，
     调用方据此回退到正常网络打标。
 
+    own_only=True 时只读这张图**自己**的 XMP（JPG/PNG 读内嵌，不读可能属于
+    同名 RAW 的 sidecar），用于「ARW 复用同名 JPG」这类必须区分归属的场景。
+
     返回字段与 TagResult 对齐：tags / description / model / model_display / tagged_at。
     """
     p = Path(path)
     try:
-        tree, keywords, desc = X.read_image_xmp(p)
+        if own_only and p.suffix.lower() in (".jpg", ".jpeg", ".png"):
+            tree, keywords, desc = X.read_xmp(p)
+        else:
+            tree, keywords, desc = X.read_image_xmp(p)
     except (OSError, ValueError):
         return None
     ai_tags = [k[len(X.AI_PREFIX):] for k in keywords if k.startswith(X.AI_PREFIX)]
@@ -98,6 +104,17 @@ def read_ai_result(path: Any) -> Optional[dict]:
         "model_display": str(meta.get("modelDisplay") or ""),
         "tagged_at": tagged_at,
     }
+
+
+def read_own_xmp(path: Path):
+    """读这张图**自己**的 XMP 树，绕开可能属于同名邻居的共享 sidecar。
+
+    JPG/PNG：只读内嵌 XMP（文件本身永远只描述自己）；
+    RAW/TIFF：仍读自己的 sidecar（非内嵌格式，sidecar 是唯一载体）。
+    """
+    if path.suffix.lower() in (".jpg", ".jpeg", ".png"):
+        return X.read_xmp(path)[0]
+    return X.read_image_xmp(path)[0]
 
 
 def apply_result(result: "TagResult", img: "ImageRef", *,
@@ -137,8 +154,9 @@ def apply_result(result: "TagResult", img: "ImageRef", *,
     # 5. 写盘（JPEG/PNG 内嵌、RAW sidecar），内部逐份回读校验 + 失败回滚
     targets = X.write_image_xmp(local_path, tree)
 
-    # 6. 额外校验 AI 溯源字段确实写进去了（write_image_xmp 只校验 dc 字段）
-    back, _, _ = X.read_image_xmp(local_path)
+    # 6. 额外校验 AI 溯源字段确实写进去了（write_image_xmp 只校验 dc 字段）。
+    #    这里按「这张图自己的」载体回读，避免共享 sidecar 时读到同名邻居的标签。
+    back = read_own_xmp(local_path)
     got = read_ai_meta(back)
     want = {"model": result.model_id or "", "modelDisplay": result.model_display or "",
             "taggedAt": result.tagged_at or ""}

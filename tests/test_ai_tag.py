@@ -2048,5 +2048,213 @@ class RawReuseTest(unittest.TestCase):
         self.assertEqual(got["tags"], ["x"])
 
 
+class SharedSidecarTest(unittest.TestCase):
+    """RAW 与同名 JPG 共用 `DSC001.xmp` 时的读写隔离。
+
+    `Path.with_suffix(".xmp")` 让 DSC001.ARW 和 DSC001.JPG 指向同一个 sidecar。
+    v1.5.0 之前：JPG 会把这个 sidecar 当成自己的标签来读，回写时又两处都写，
+    结果 RAW 的标签被 JPG 覆盖；复用路径下还会把 RAW 自己的标签当成
+    「同名 JPG 已打标」而复用，并据此标记索引。
+    """
+
+    ARW = b"fake raw payload"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.cfg = C.Config()
+        self.cfg.output_dir = str(self.root / "out")
+        self.jpg = self.root / "DSC001.JPG"
+        from PIL import Image
+        Image.new("RGB", (48, 48), (20, 40, 60)).save(self.jpg, format="JPEG")
+        self.arw = self.root / "DSC001.ARW"
+        self.arw.write_bytes(self.ARW)
+        self.sidecar = self.root / "DSC001.xmp"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _tag(self, path, tags, desc="", model="m", tagged_at="2026-12-08T10:00:00+08:00"):
+        WB.apply_result(M.TagResult(image_path=str(path), tags=list(tags),
+                                    description=desc, model_id=model,
+                                    model_display=model, tagged_at=tagged_at),
+                        T.ImageRef(local=str(path)))
+
+    def test_jpeg_ignores_sidecar_owned_by_raw(self):
+        """同名 RAW 存在时，JPG 的标签只来自内嵌，不读共享 sidecar。"""
+        self.sidecar.write_text(
+            X.XPACKET_HEAD + '<x:xmpmeta xmlns:x="adobe:ns:meta/"></x:xmpmeta>'
+            + X.XPACKET_TAIL, encoding="utf-8")
+        self._tag(self.arw, ["RAW的标签"])
+        self.assertEqual(X.read_image_xmp(self.arw)[1], ["ai/RAW的标签"])
+        self.assertEqual(X.read_image_xmp(self.jpg)[1], [])       # 不串读
+        self.assertFalse(D.read_ai_status(self.jpg).tagged)
+
+    def test_jpeg_writeback_does_not_touch_raw_sidecar(self):
+        """给 JPG 打标只写内嵌，不覆盖 RAW 的 sidecar。"""
+        self._tag(self.arw, ["RAW的标签"], desc="raw 描述", model="m_raw")
+        before = self.sidecar.read_bytes()
+        self.assertEqual([p.name for p in X.metadata_targets(self.jpg)],
+                         ["DSC001.JPG"])
+        self._tag(self.jpg, ["JPG的标签"], desc="jpg 描述", model="m_jpg")
+        self.assertEqual(self.sidecar.read_bytes(), before)
+        self.assertEqual(X.read_image_xmp(self.arw)[1], ["ai/RAW的标签"])
+        self.assertEqual(X.read_image_xmp(self.jpg)[1], ["ai/JPG的标签"])
+        # JPG 的内嵌确实写上了
+        self.assertIn("ai/JPG的标签", X.read_embedded_xmp(self.jpg))
+
+    def test_jpeg_without_raw_still_writes_sidecar(self):
+        """没有同名 RAW 时，JPG 的 sidecar 行为保持原样（有 sidecar 就两处都写）。"""
+        self.arw.rename(self.root / "DSC001.notraw")
+        self.sidecar.write_text(
+            X.XPACKET_HEAD + '<x:xmpmeta xmlns:x="adobe:ns:meta/"></x:xmpmeta>'
+            + X.XPACKET_TAIL, encoding="utf-8")
+        self.assertEqual([p.name for p in X.metadata_targets(self.jpg)],
+                         ["DSC001.JPG", "DSC001.xmp"])
+
+    def test_reuse_ignores_raw_own_sidecar(self):
+        """只给 RAW 打过标时，不能被判成「同名 JPG 已打标」而复用。"""
+        self._tag(self.arw, ["RAW的标签"])
+        self.assertEqual(X.read_image_xmp(self.jpg)[1], [])   # JPG 自己没有标签
+        raw2 = self.root / "DSC002.ARW"
+        raw2.write_bytes(self.ARW)
+        task = T.create_task("example", [T.ImageRef(local=str(self.arw))])
+        calls = []
+        with mock.patch.object(M, "client_for",
+                               side_effect=RawReuseTest._factory(record=calls,
+                                                                 tags=("网络",))):
+            T.run_task(task, cfg=self.cfg)
+        self.assertEqual(len(calls), 1, "JPG 未打标，应回退网络打标")
+        self.assertEqual(task.results[0]["tags"], ["网络"])
+
+    def test_reuse_still_works_with_real_jpeg_tags(self):
+        """JPG 内嵌已打标（经共享 sidecar 名字）时，ARW 仍能正常复用。"""
+        self._tag(self.arw, ["RAW旧"], desc="", model="m_raw")
+        self._tag(self.jpg, ["来自JPG"], desc="jpg 描述", model="m_jpg")
+        # 造出「JPG 已打标」：先删掉 RAW，避免 sidecar 归属混淆后再写 JPG 内嵌
+        self.arw.rename(self.root / "DSC001_ARW.bak")
+        self._tag(self.jpg, ["来自JPG"], desc="jpg 描述", model="m_jpg")
+        (self.root / "DSC001_ARW.bak").rename(self.arw)
+        task = T.create_task("example", [T.ImageRef(local=str(self.arw))])
+        calls = []
+        with mock.patch.object(M, "client_for",
+                               side_effect=RawReuseTest._factory(record=calls,
+                                                                 fail=True)):
+            T.run_task(task, cfg=self.cfg)
+        self.assertEqual(calls, [])
+        self.assertEqual(task.results[0]["tags"], ["来自JPG"])
+        self.assertEqual(task.results[0]["model_id"], "m_jpg")
+
+    def test_index_not_marked_tagged_by_borrowed_result(self):
+        """借用 RAW 的 sidecar 不能把 RAW 自己记成已打标（否则以后永远跳过）。"""
+        index = D.Index(self.root / "idx.sqlite")
+        try:
+            self._tag(self.arw, ["RAW的标签"])
+            task = T.create_task("example", [T.ImageRef(local=str(self.arw))])
+            with mock.patch.object(M, "client_for",
+                                   side_effect=RawReuseTest._factory(tags=("网络",))):
+                T.run_task(task, cfg=self.cfg, index=index)
+            # 走的是网络（没复用），索引里的标签应来自这次网络结果
+            rec = index.get(D.media_id_of(self.arw))
+            self.assertIsNotNone(rec)
+            self.assertEqual(rec.get("status"), D.STATUS_TAGGED)
+            self.assertEqual(task.results[0]["tags"], ["网络"])
+        finally:
+            index.close()
+
+    def test_same_stem_neighbours(self):
+        self.assertTrue(X.has_shared_sidecar(self.jpg))
+        self.assertFalse(X.has_shared_sidecar(self.arw))       # RAW 自己的 sidecar
+        lone = self.root / "DSC009.JPG"
+        from PIL import Image
+        Image.new("RGB", (8, 8)).save(lone, format="JPEG")
+        self.assertFalse(X.has_shared_sidecar(lone))
+        names = [p.name for p in X.same_stem_neighbours(self.jpg)]
+        self.assertEqual(names, ["DSC001.ARW"])
+
+
+class RawFileUntouchedTest(unittest.TestCase):
+    """RAW 源文件（字节 / mtime / ctime / 权限）在打标与回写后必须完全不变。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.cfg = C.Config()
+        self.cfg.output_dir = str(self.root / "out")
+        self.cfg.concurrency = 2
+        self.arw = self.root / "DSC001.ARW"
+        self.arw.write_bytes(b"raw-bytes-" * 100)
+        self.old = 1588298400            # 2020-05-01，模拟拍摄时间
+        os.utime(self.arw, (self.old, self.old))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _snapshot(self):
+        st = self.arw.stat()
+        return {"bytes": self.arw.read_bytes(), "mtime": st.st_mtime_ns,
+                "ctime": st.st_ctime_ns, "mode": st.st_mode,
+                "ino": st.st_ino, "size": st.st_size}
+
+    def _tag(self, path, tags=("T",)):
+        WB.apply_result(M.TagResult(image_path=str(path), tags=list(tags),
+                                    description="", model_id="m", model_display="m",
+                                    tagged_at="2026-12-08T10:00:00+08:00"),
+                        T.ImageRef(local=str(path)))
+
+    def test_mtime_preserved_on_writeback(self):
+        before = self._snapshot()
+        self._tag(self.arw, ["风景"])
+        after = self._snapshot()
+        self.assertEqual(after["mtime"], before["mtime"])
+        self.assertEqual(after["bytes"], before["bytes"])
+        self.assertEqual((self.root / "DSC001.xmp").exists(), True)
+
+    def test_sibling_jpeg_writeback_leaves_raw_untouched(self):
+        """核心回归：给同名 JPG 打标，ARW 的时间戳与 inode 都不能变。"""
+        from PIL import Image
+        jpg = self.root / "DSC001.JPG"
+        Image.new("RGB", (40, 40), (1, 2, 3)).save(jpg, format="JPEG")
+        os.utime(jpg, (self.old, self.old))
+        before = self._snapshot()
+        self._tag(jpg, ["JPG标签"])
+        after = self._snapshot()
+        self.assertEqual(after["mtime"], before["mtime"])
+        self.assertEqual(after["ctime"], before["ctime"])
+        self.assertEqual(after["ino"], before["ino"])
+        self.assertEqual(after["bytes"], before["bytes"])
+        leftover = [p.name for p in self.root.iterdir() if p.name.startswith(".")]
+        self.assertEqual(leftover, [], "不应留下备份/临时文件")
+
+    def test_no_sidecar_on_raw_before_is_created(self):
+        before = self._snapshot()
+        self._tag(self.arw)
+        self.assertTrue((self.root / "DSC001.xmp").exists())
+        self.assertEqual(self._snapshot()["mtime"], before["mtime"])
+
+    def test_run_task_with_sibling_jpeg(self):
+        """走完整任务流程（含复用判定）后 ARW 时间戳仍不变。"""
+        from PIL import Image
+        Image.new("RGB", (40, 40)).save(self.root / "DSC001.JPG", format="JPEG")
+        before = self._snapshot()
+        task = T.create_task("example", [T.ImageRef(local=str(self.root / "DSC001.JPG")),
+                                         T.ImageRef(local=str(self.arw))])
+        with mock.patch.object(M, "client_for",
+                               side_effect=RawReuseTest._factory(tags=("同批",))):
+            T.run_task(task, cfg=self.cfg)
+        self.assertEqual(self._snapshot()["mtime"], before["mtime"])
+        self.assertEqual(self._snapshot()["ctime"], before["ctime"])
+        self.assertTrue((self.root / "DSC001.xmp").exists())
+        self.assertEqual(X.read_image_xmp(self.arw)[1], ["ai/同批"])
+
+    def test_temp_files_are_hidden_and_unique(self):
+        """临时文件要以 . 开头（不会被当照片扫进来），且不与其他扩展名共名。"""
+        import ai_tag.xmp_tag as _X
+        self.assertEqual(_X._tmp_beside(Path("/p/DSC001.JPG")).name,
+                         ".DSC001.JPG.tmp")
+        self.assertNotEqual(_X._tmp_beside(Path("/p/DSC001.JPG")).name,
+                            _X._tmp_beside(Path("/p/DSC001.PNG")).name)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

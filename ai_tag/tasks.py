@@ -208,8 +208,12 @@ def run_task(task: Task, *, progress_cb: Optional[Callable[[Dict[str, Any]], Non
         if not sib:
             return _resolve_local(img, access, tmp_dir, i), None, False
 
-        jpg_local = access.download(
-            sib, tmp_dir / f"{i:05d}_{PurePosixPath(sib).name}")
+        # 同批里这张 JPG 自己也被处理过的话，本地副本已在 tmp 目录（且可能刚打完标）。
+        # 直接用它，省掉一次几 MB 的重复下载。phase 顺序保证 JPG 先于 RAW 完成。
+        jpg_local = _local_copy_of(sib, tmp_dir)
+        if jpg_local is None:
+            jpg_local = access.download(
+                sib, tmp_dir / f"{i:05d}_{PurePosixPath(sib).name}")
         res = W.read_ai_result(jpg_local, own_only=True)
         if res:
             return jpg_local, (f"复用远程同名 JPG：{PurePosixPath(sib).name}", res), True
@@ -406,6 +410,27 @@ def _is_raw_like(img: ImageRef) -> bool:
 
 
 _JPEG_EXTS = (".jpg", ".jpeg")
+
+
+def _local_copy_of(remote_name: str, tmp_dir: Path):
+    """本批已下载到 tmp 目录的同名 JPG 副本（按 stem 匹配）。
+
+    tmp 里的副本名形如 `00003_DSC001.JPG`：前 5 位是输入序号，后面才是原名。
+    同一批里 JPG 先于 RAW 处理，所以处理 RAW 时它的副本通常已存在——直接拿来用，
+    不必再向 NAS 要一次同样的字节。
+    """
+    stem = PurePosixPath(remote_name).stem.lower()
+    try:
+        for f in tmp_dir.iterdir():
+            if f.suffix.lower() not in _JPEG_EXTS:
+                continue
+            # 去掉「序号_」前缀后再比，兼容 IMG_0001 这种自带下划线的名字
+            name = f.stem.split("_", 1)[-1] if "_" in f.stem else f.stem
+            if name.lower() == stem:
+                return f
+    except OSError:
+        pass
+    return None
 
 
 def _remote_jpeg_sibling(access, remote_path: str,

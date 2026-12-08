@@ -193,10 +193,38 @@ RAW  → [sidecar]
 
 - 「读」：JPG/PNG 在同名邻居存在时只读内嵌，避免把邻居的标签算成自己的；
 - 「写」：JPG 在同名 RAW 存在时只写内嵌，避免覆盖 RAW 的 sidecar；
-- 「校验」：按图片自身载体回读（`writeback.read_own_xmp`），不被邻居掩盖；
+- 「校验」：按**实际写入载体**的格式回读（`writeback._read_tree_at`），不被邻居掩盖——
+  远程 RAW 写的是 sidecar，就不会去读本地 JPG 的内嵌；
 - 「复用」：只认 JPG 自己的内嵌 XMP（`read_ai_result(own_only=True)`）。
 
 RAW 原文件在整个流程中字节不变：备份与回滚只针对「当前这张图」，不碰任何同名邻居。
+
+### 远程 RAW：JPG 替身
+
+远程 RAW 的本地副本目录里只有它自己，看不到 NAS 上的同名 JPG，所以本地那套
+`_jpeg_siblings()` 用不上。远程走另一条路（`tasks._remote_jpeg_sibling`）：
+
+```
+1. access.list(父目录)  → 按 stem 建索引（小写），只收 .jpg/.jpeg
+2. 命中 → 只 download 那张 JPG（不下载 RAW）
+3. read_ai_result(jpg, own_only=True)
+     有有效标签 → 复用，0 次模型调用
+     无         → 用这张 JPG 打一次标
+4. 结果写 .xmp → 上传 .xmp
+```
+
+关键约束：**回写目标按远程路径的扩展名决定，不是按本地副本**。
+`writeback.write_paths_for(local, remote)` 就是这个判断点——远程是 `.arw` 时
+返回 `[local.with_suffix(".xmp")]`，哪怕本地副本是个 `.JPG`。这样：
+
+- 不会去改本地 JPG 副本（改了也没意义，它是临时素材）；
+- 更不会把 JPG 上传成 `DSC001.ARW`（那是最坏的情况：用 JPG 覆盖 RAW 原图）。
+
+`apply_result` 里还有一层硬保护：远程目标属于 sidecar 承载格式时，
+若上传列表里出现图片文件，直接抛 `RuntimeError` 而不是继续。
+
+目录清单按父目录缓存（`remote_jpeg_cache`），同目录几十个 RAW 只列一次，
+不会把 NAS 打爆。
 
 ## 并发模型
 

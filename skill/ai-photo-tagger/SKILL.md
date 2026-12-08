@@ -7,7 +7,7 @@ description_zh: "用视觉大模型批量给照片打标签，并把关键词、
 description_en: "Batch tag photos with vision LLMs and write the tags back into XMP metadata readable by Lightroom, Bridge and digiKam."
 category: "media"
 author: "Schumi"
-version: "1.5.2"
+version: "1.5.3"
 ---
 
 # AI 照片打标
@@ -163,6 +163,11 @@ python3 "$SKILL_DIR/scripts/ai_tag_cli.py" tag \
 若该 JPG 已打标且结果有效，直接用它的标签、描述与模型溯源写入 RAW，**不调用模型**；
 未找到 / 未打标 / 半成品 / 空结果时才回退网络打标。同批次内 JPG 也会先于 RAW 处理。
 这能省下大量重复费用，遇到「同目录同时有 JPG 和 ARW」时应主动说明这一点。
+
+**NAS 远程 RAW 也支持复用**（v1.5.3 起）：在远程同目录找同名 JPG，命中就**只下载那张 JPG**，
+不下载 30-50MB 的 RAW。JPG 已打标则 0 次模型调用；未打标则用这张 JPG 打一次标。
+**任何情况下都只上传 `.xmp`**，不会上传或覆盖 NAS 上的 RAW / JPG 原文件——
+用户如果担心「打标会不会动我的原片」，可以直接说明这一点。
 
 **同名 JPG 与 RAW 共用 `.xmp`**：`DSC001.JPG` 和 `DSC001.ARW` 的 sidecar 都是
 `DSC001.xmp`。程序按「JPG 只读写内嵌、RAW 只读写 sidecar」隔离，因此：

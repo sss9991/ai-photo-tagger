@@ -21,7 +21,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, asdict
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
 try:
@@ -174,32 +174,68 @@ def run_task(task: Task, *, progress_cb: Optional[Callable[[Dict[str, Any]], Non
     # 同一目录内 JPG/JPEG 的候选索引：RAW 复用同名 JPG 结果时用到。
     # 每个 run_task 独立一份，避免跨任务缓存到过期状态。
     jpeg_cache: Dict[Path, Dict[str, List[Path]]] = {}
+    # 远程目录清单缓存：{远程父目录: {小写 stem: 远程 jpg 路径}}。
+    # 一个目录里通常有几十个 RAW，逐个 list 会让 NAS 被打爆，必须缓存。
+    remote_jpeg_cache: Dict[str, Dict[str, str]] = {}
 
-    def tag_one(i: int, local: Path, img: ImageRef) -> "M.TagResult":
-        """产出单张图的打标结果：优先复用同名 JPG，否则走网络。
+    def prepare_source(i: int, img: ImageRef) -> tuple:
+        """决定用哪个本地文件作为打标素材，并尽量复用已有结果。
 
-        复用条件（全部满足才复用，否则回退网络）：
-          1. 当前是本地相机源文件（RAW）；
-          2. 同目录存在同名 JPG/JPEG（扩展名大小写不敏感）；
-          3. 该 JPG 已打标且结果有效（有 ai/ 标签 + ai:taggedAt）。
-        复用不发起网络请求；结果沿用原 JPG 的标签、描述与模型溯源信息，
-        并通过既有 upload_info 字段标注来源，回写格式保持完全一致。
+        返回 (local_path, reused, stand_in)：
+          local_path —— 本地素材路径（回写与读 XMP 都用它）；
+          reused     —— (来源标识, 结果 dict) 或 None；
+          stand_in   —— True 表示本地素材是「替身」：用同名 JPG 代表远程 RAW。
+                        回写时只写/传 sidecar，绝不动这个 JPG，更不会传回 NAS。
         """
-        if _is_local_raw(img):
-            hit = _reusable_result(Path(local), jpeg_cache)
-            if hit is not None:
-                src, res = hit
-                return M.TagResult(
-                    image_path=str(local),
-                    tags=list(res["tags"]),
-                    description=res["description"],
-                    model_id=res["model"],
-                    model_display=res["model_display"],
-                    tagged_at=res["tagged_at"],
-                    upload_info=f"复用同目录 JPG：{src.name}",
-                    raw={"reused_from": str(src)},
-                )
-        return client.tag_images([local], max_edge=max_edge)
+        # ---------- 本地文件 ----------
+        if img.local:
+            p = _resolve_local(img, access, tmp_dir, i)
+            if _is_raw_path(p):
+                hit = _reusable_result(p, jpeg_cache)
+                if hit is not None:
+                    src, res = hit
+                    return p, (f"复用同目录 JPG：{src.name}", res), False
+            return p, None, False
+
+        # ---------- 远程文件 ----------
+        remote = str(img.remote)
+        if not _is_raw_path(PurePosixPath(remote)):
+            return _resolve_local(img, access, tmp_dir, i), None, False
+
+        # 远程 RAW：先找同目录同名 JPG。找到就只下载 JPG（几十 KB~MB 级），
+        # 不下载 RAW（动辄 30-50MB），也绝不把任何东西传回这两个原文件。
+        sib = _remote_jpeg_sibling(access, remote, remote_jpeg_cache)
+        if not sib:
+            return _resolve_local(img, access, tmp_dir, i), None, False
+
+        jpg_local = access.download(
+            sib, tmp_dir / f"{i:05d}_{PurePosixPath(sib).name}")
+        res = W.read_ai_result(jpg_local, own_only=True)
+        if res:
+            return jpg_local, (f"复用远程同名 JPG：{PurePosixPath(sib).name}", res), True
+        # JPG 未打标：就用这张 JPG 打一次标（只调一次模型），结果写给 RAW 的 sidecar
+        return jpg_local, None, True
+
+    def tag_one(i: int, local: Path, img: ImageRef, reused, stand_in: bool) -> "M.TagResult":
+        """产出单张图的打标结果：优先复用同名 JPG，否则走网络（仅一次）。"""
+        if reused is not None:
+            note, res = reused
+            return M.TagResult(
+                image_path=str(local),
+                tags=list(res["tags"]),
+                description=res["description"],
+                model_id=res["model"],
+                model_display=res["model_display"],
+                tagged_at=res["tagged_at"],
+                upload_info=note,
+                raw={"reused_from": note},
+            )
+        result = client.tag_images([local], max_edge=max_edge)
+        if stand_in:
+            # 素材是 JPG 替身，但结果是给 RAW 的；标注清楚，避免误读为「JPG 被改了」
+            result.upload_info = "远程同名 JPG 打标（JPG 原文件未改动）"
+            result.raw = {"stand_in_from": str(local)}
+        return result
 
     def process_one(i: int, img: ImageRef) -> tuple:
         """处理单张图，返回 (rec, failure) 二元组，其中恰有一个非 None。
@@ -208,8 +244,8 @@ def run_task(task: Task, *, progress_cb: Optional[Callable[[Dict[str, Any]], Non
         因此可以安全地在线程池里并发执行。task 的写入统一在主线程按输入顺序完成。
         """
         try:
-            local = _resolve_local(img, access, tmp_dir, i)
-            result = tag_one(i, local, img)
+            local, reused, stand_in = prepare_source(i, img)
+            result = tag_one(i, local, img, reused, stand_in)
             rec = asdict(result)
             # 回写 XMP（默认开启；失败不阻断打标签，单独记录）
             if writeback:
@@ -273,11 +309,12 @@ def run_task(task: Task, *, progress_cb: Optional[Callable[[Dict[str, Any]], Non
         if progress_cb:
             progress_cb(task.progress())
 
-    # 处理顺序：先非 RAW，再本地 RAW。这样同批次里同名 JPG 先完成并回写，
-    # 随后处理 RAW 时即可复用刚写入的结果；跨批次复用由磁盘上既有 XMP 提供。
+    # 处理顺序：先非 RAW，再 RAW（本地与远程都算）。
+    # 这样同批次里同名 JPG 先完成并回写/上传，随后处理 RAW 时即可复用刚写入的结果；
+    # 跨批次复用由既有 XMP（本地文件 / NAS 上的 JPG 内嵌）提供。
     # 结果最终按输入索引排序归并，保证顺序与输入一致、不受处理顺序影响。
-    phase_a = [i for i, img in enumerate(task.images) if not _is_local_raw(img)]
-    phase_b = [i for i, img in enumerate(task.images) if _is_local_raw(img)]
+    phase_a = [i for i, img in enumerate(task.images) if not _is_raw_like(img)]
+    phase_b = [i for i, img in enumerate(task.images) if _is_raw_like(img)]
     order = phase_a + phase_b
     collected: List[tuple] = []   # (index, rec, failure)
 
@@ -354,9 +391,51 @@ def run_task(task: Task, *, progress_cb: Optional[Callable[[Dict[str, Any]], Non
     return task
 
 
-def _is_local_raw(img: ImageRef) -> bool:
-    """本地图片且扩展名属于相机 RAW。"""
-    return bool(img.local) and Path(img.local).suffix.lower() in X.RAW_EXTS
+def _is_raw_path(p) -> bool:
+    """路径的扩展名是否属于相机 RAW（本地 Path 与远程 PurePosixPath 通用）。"""
+    return Path(str(p)).suffix.lower() in X.RAW_EXTS
+
+
+def _is_raw_like(img: ImageRef) -> bool:
+    """本地或远程的相机源文件。远程 RAW 也放到后一批处理，理由同本地。"""
+    if img.local:
+        return _is_raw_path(img.local)
+    if img.remote:
+        return _is_raw_path(PurePosixPath(str(img.remote)))
+    return False
+
+
+_JPEG_EXTS = (".jpg", ".jpeg")
+
+
+def _remote_jpeg_sibling(access, remote_path: str,
+                         cache: Dict[str, Dict[str, str]]):
+    """在远程同目录查找与 remote_path 同名的 JPG/JPEG，返回其远程路径（或 None）。
+
+    匹配规则与本地一致：**同一目录 + 文件名（不含扩展名）完全相同**，
+    扩展名大小写不敏感（.jpg/.jpeg/.JPG/.JPEG）。不递归。
+    目录清单按父目录缓存，避免一个目录里几十个 RAW 各列一次目录。
+    """
+    if access is None:
+        return None
+    p = PurePosixPath(remote_path)
+    parent = "" if str(p.parent) in (".", "") else str(p.parent)
+    index = cache.get(parent)
+    if index is None:
+        index = {}
+        try:
+            entries = sorted(access.list(parent), key=lambda f: f.name.lower())
+        except Exception:  # noqa: BLE001 列目录失败就当没有同名 JPG，回退下载 RAW
+            entries = []
+        for f in entries:
+            if getattr(f, "is_dir", False):
+                continue
+            fp = PurePosixPath(f.name)
+            if fp.suffix.lower() not in _JPEG_EXTS:
+                continue
+            index.setdefault(fp.stem.lower(), f.path)
+        cache[parent] = index
+    return index.get(p.stem.lower())
 
 
 def _jpeg_siblings(raw_path: Path,

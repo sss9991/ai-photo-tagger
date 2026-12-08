@@ -2458,5 +2458,335 @@ class RemoteTaskTest(unittest.TestCase):
         self.assertEqual(acc.files["DSC001.ARW"], payload)
 
 
+class RemoteRawReuseTest(unittest.TestCase):
+    """远程 RAW 复用同名 JPG。
+
+    需求要点（全部要在测试里锁死）：
+      1. 按「同一目录 + 相同文件名（不含扩展名）」找 JPG/JPEG，扩展名大小写不敏感；
+      2. 找到就**只下载 JPG**，不下 RAW；
+      3. JPG 已打标 → 复用，0 次模型调用；
+      4. JPG 未打标 → 只调 1 次模型（用 JPG），结果写给 RAW 的 sidecar；
+      5. **严禁上传 RAW 或 JPG 原文件**，只允许上传 `.xmp`。
+    """
+
+    REMOTE_RAW = "photos/2026/DSC001.ARW"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.cfg = C.Config()
+        self.cfg.output_dir = str(self.root / "out")
+        self.cfg.concurrency = 1
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    # ---------- 夹具 ----------
+
+    @staticmethod
+    def _jpeg_bytes(color=(20, 40, 60), size=48):
+        from PIL import Image
+        buf = io.BytesIO()
+        Image.new("RGB", (size, size), color).save(buf, format="JPEG")
+        return buf.getvalue()
+
+    def _tagged_jpeg_bytes(self, tags, desc="旧描述", model="m_old"):
+        """生成一张内嵌已打标的 JPG 字节（在临时目录里打完再读回）。"""
+        d = self.root / "seed"
+        d.mkdir(exist_ok=True)
+        p = d / "seed.JPG"
+        p.write_bytes(self._jpeg_bytes())
+        WB.apply_result(
+            M.TagResult(image_path=str(p), tags=list(tags), description=desc,
+                        model_id=model, model_display="旧模型",
+                        tagged_at="2026-12-01T09:00:00+08:00"),
+            T.ImageRef(local=str(p)))
+        data = p.read_bytes()
+        p.unlink()
+        d.rmdir()
+        return data
+
+    class _NAS:
+        """内存 NAS：可断言「上传了什么」与「下载了什么」。"""
+
+        def __init__(self, files):
+            self.files = dict(files)
+            self.uploads = []
+            self.downloads = []
+            self.list_calls = []
+
+        def list(self, d=""):
+            from ai_tag.storage import RemoteFile
+            d = (d or "").strip("/")
+            self.list_calls.append(d)
+            out = []
+            for path in sorted(self.files):
+                parent = str(Path(path).parent).replace("\\", "/")
+                parent = "" if parent == "." else parent
+                if parent != d:
+                    continue
+                out.append(RemoteFile(name=Path(path).name, path=path,
+                                      size=len(self.files[path]), is_dir=False))
+            return out
+
+        def download(self, remote, dst):
+            dst = Path(dst)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(self.files[remote])
+            self.downloads.append(remote)
+            return dst
+
+        def upload(self, local, remote):
+            self.uploads.append((Path(local).name, remote))
+            self.files[remote] = Path(local).read_bytes()
+            return remote
+
+        def close(self):
+            pass
+
+        @property
+        def uploaded_originals(self):
+            """上传到图片扩展名的记录（应当永远为空）。"""
+            return [u for u in self.uploads
+                    if u[1].lower().endswith((".arw", ".jpg", ".jpeg", ".nef",
+                                              ".cr2", ".png", ".tif", ".dng"))]
+
+    def _run(self, files, remote=None):
+        nas = self._NAS(files)
+        before = dict(nas.files)
+        calls = []
+
+        def factory(model_id, _cfg):
+            c = mock.MagicMock()
+
+            def tag(images, **kw):
+                calls.append(Path(images[0]).name)
+                return M.TagResult(image_path=str(images[0]), tags=["网络结果"],
+                                   description="net", model_id=model_id,
+                                   model_display="NET",
+                                   tagged_at="2026-12-08T23:30:00+08:00")
+
+            c.tag_images.side_effect = tag
+            return c
+
+        task = T.create_task("example", [T.ImageRef(remote=remote or self.REMOTE_RAW)])
+        with mock.patch.object(M, "client_for", side_effect=factory):
+            T.run_task(task, cfg=self.cfg, access=nas)
+        return nas, task, calls, before
+
+    # ---------- 核心场景 ----------
+
+    def test_reuse_tagged_jpeg_without_model_call(self):
+        """JPG 已打标：不调模型、不下载 RAW、只上传 .xmp。"""
+        jpg = self._tagged_jpeg_bytes(["风景", "户外"])
+        nas, task, calls, before = self._run({
+            self.REMOTE_RAW: b"RAW-BYTES" * 100,
+            "photos/2026/DSC001.JPG": jpg,
+        })
+        rec = task.results[0]
+        self.assertEqual(calls, [])                                # 0 次模型调用
+        self.assertEqual(nas.downloads, ["photos/2026/DSC001.JPG"])  # 只下 JPG
+        self.assertEqual(nas.uploads, [("00000_DSC001.xmp",
+                                        "photos/2026/DSC001.xmp")])
+        self.assertEqual(rec["tags"], ["风景", "户外"])
+        self.assertIn("复用远程同名 JPG", rec["upload_info"])
+        self.assertEqual(rec["model_id"], "m_old")
+        self.assertEqual(nas.uploaded_originals, [])
+
+    def test_untagged_jpeg_tagged_once_and_only_sidecar_uploaded(self):
+        """JPG 未打标：只用 JPG 调一次模型，只上传 .xmp，JPG 字节不变。"""
+        jpg = self._jpeg_bytes()
+        nas, task, calls, before = self._run({
+            self.REMOTE_RAW: b"RAW-BYTES" * 100,
+            "photos/2026/DSC001.JPG": jpg,
+        })
+        rec = task.results[0]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0], "00000_DSC001.JPG")     # 打的是 JPG，不是 RAW
+        self.assertEqual(nas.downloads, ["photos/2026/DSC001.JPG"])
+        self.assertEqual([u[1] for u in nas.uploads], ["photos/2026/DSC001.xmp"])
+        self.assertEqual(nas.files["photos/2026/DSC001.JPG"], before["photos/2026/DSC001.JPG"])
+        self.assertEqual(nas.files[self.REMOTE_RAW], before[self.REMOTE_RAW])
+        self.assertIn("JPG 原文件未改动", rec["upload_info"])
+        self.assertIn("ai/网络结果", nas.files["photos/2026/DSC001.xmp"].decode())
+
+    def test_no_sibling_falls_back_to_raw(self):
+        """没有同名 JPG：下载 RAW 打标，仍只上传 .xmp。"""
+        nas, task, calls, before = self._run({self.REMOTE_RAW: b"RAW" * 100})
+        self.assertEqual(calls, ["00000_DSC001.ARW"])
+        self.assertEqual(nas.downloads, [self.REMOTE_RAW])
+        self.assertEqual([u[1] for u in nas.uploads], ["photos/2026/DSC001.xmp"])
+        self.assertEqual(nas.uploaded_originals, [])
+
+    def test_extension_case_and_alias(self):
+        """`.JPG` `.jpeg` `.JPEG` 都能匹配；`.NEF` 也走同一套。"""
+        cases = [("DSC001.JPG", ".ARW"), ("DSC001.jpeg", ".ARW"),
+                 ("DSC001.JPEG", ".ARW"), ("DSC002.jpg", ".NEF")]
+        for jpg_name, raw_ext in cases:
+            with self.subTest(jpg=jpg_name, raw=raw_ext):
+                stem = jpg_name.rsplit(".", 1)[0]
+                remote = f"photos/{stem}{raw_ext}"
+                nas, task, calls, _ = self._run({
+                    remote: b"RAW" * 50,
+                    f"photos/{jpg_name}": self._tagged_jpeg_bytes(["命中"]),
+                }, remote=remote)
+                self.assertEqual(calls, [], f"{jpg_name} 应命中复用")
+                self.assertEqual(task.results[0]["tags"], ["命中"])
+                self.assertEqual(nas.uploaded_originals, [])
+
+    def test_different_stem_not_reused(self):
+        """不同文件名不复用。"""
+        nas, task, calls, _ = self._run({
+            self.REMOTE_RAW: b"RAW" * 50,
+            "photos/2026/DSC999.JPG": self._tagged_jpeg_bytes(["别的图"]),
+        })
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(task.results[0]["tags"], ["网络结果"])
+
+    def test_subdirectory_sibling_not_used(self):
+        """只在同一目录找，不跨子目录。"""
+        nas, task, calls, _ = self._run({
+            self.REMOTE_RAW: b"RAW" * 50,
+            "photos/2026/other/DSC001.JPG": self._tagged_jpeg_bytes(["隔壁目录"]),
+        })
+        self.assertEqual(len(calls), 1)
+
+    # ---------- 严禁改原文件 ----------
+
+    def test_no_original_file_is_ever_uploaded(self):
+        """把每个场景都跑一遍，断言上传记录里没有任何图片扩展名。"""
+        scenarios = [
+            {"photos/DSC001.ARW": b"RAW", "photos/DSC001.JPG": self._jpeg_bytes()},
+            {"photos/DSC001.ARW": b"RAW",
+             "photos/DSC001.JPG": self._tagged_jpeg_bytes(["有标签"])},
+            {"photos/DSC001.ARW": b"RAW"},
+        ]
+        for files in scenarios:
+            with self.subTest(files=sorted(files)):
+                nas, _task, _calls, _before = self._run(files)
+                self.assertEqual(nas.uploaded_originals, [],
+                                 f"不应上传原文件，实际：{nas.uploads}")
+                # 除新增的 .xmp 外，其余文件字节完全不变
+                for path, data in _before.items():
+                    self.assertEqual(nas.files[path], data, f"{path} 被改动")
+
+    def test_sidecar_never_overwrites_originals_on_upload_error(self):
+        """上传失败时只抛错，不产生任何对原文件的副作用。"""
+        jpg = self._jpeg_bytes()
+        before = {self.REMOTE_RAW: b"RAW" * 20,
+                  "photos/2026/DSC001.JPG": jpg}
+        nas = self._NAS(before)
+
+        def boom(local, remote):
+            raise OSError("SMB 断开")
+
+        nas.upload = boom
+
+        def factory(model_id, _cfg):
+            c = mock.MagicMock()
+            c.tag_images.side_effect = lambda images, **kw: M.TagResult(
+                image_path=str(images[0]), tags=["t"], description="",
+                model_id=model_id, model_display="N",
+                tagged_at="2026-12-08T23:30:00+08:00")
+            return c
+
+        task = T.create_task("example", [T.ImageRef(remote=self.REMOTE_RAW)])
+        with mock.patch.object(M, "client_for", side_effect=factory):
+            T.run_task(task, cfg=self.cfg, access=nas)
+        rec = task.results[0]
+        self.assertEqual(rec["writeback"], "error")
+        self.assertIn("SMB 断开", rec["writeback_error"])
+        self.assertEqual(nas.files, before)     # 远端一个字节都没变
+
+    # ---------- 目录缓存 ----------
+
+    def test_directory_listed_once_for_many_raws(self):
+        """同目录多个 RAW 只列一次目录，避免把 NAS 打爆。"""
+        files = {}
+        for n in (1, 2, 3):
+            files[f"photos/2026/DSC00{n}.ARW"] = b"RAW" * 20
+            files[f"photos/2026/DSC00{n}.JPG"] = self._tagged_jpeg_bytes([f"t{n}"])
+        nas = self._NAS(files)
+        task = T.create_task("example", [
+            T.ImageRef(remote=f"photos/2026/DSC00{n}.ARW") for n in (1, 2, 3)])
+        calls = []
+
+        def factory(model_id, _cfg):
+            c = mock.MagicMock()
+
+            def tag(images, **kw):
+                calls.append(str(images[0]))
+                return M.TagResult(image_path=str(images[0]), tags=["x"],
+                                   description="", model_id=model_id,
+                                   model_display="N",
+                                   tagged_at="2026-12-08T23:30:00+08:00")
+
+            c.tag_images.side_effect = tag
+            return c
+
+        with mock.patch.object(M, "client_for", side_effect=factory):
+            T.run_task(task, cfg=self.cfg, access=nas)
+        self.assertEqual(calls, [])                         # 三个都复用
+        self.assertEqual(len(nas.list_calls), 1, f"目录被列了 {nas.list_calls}")
+        self.assertEqual([r["tags"] for r in task.results],
+                         [["t1"], ["t2"], ["t3"]])
+        self.assertEqual(nas.uploaded_originals, [])
+
+
+class RemoteJpegNormalFlowTest(unittest.TestCase):
+    """远程 JPG 本身的打标流程不受复用功能影响（仍写内嵌并上传 JPG）。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.cfg = C.Config()
+        self.cfg.output_dir = str(self.root / "out")
+        self.cfg.concurrency = 1
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_remote_jpeg_still_uploads_itself(self):
+        from PIL import Image
+        buf = io.BytesIO()
+        Image.new("RGB", (32, 32), (9, 9, 9)).save(buf, format="JPEG")
+        payload = buf.getvalue()
+
+        class _NAS:
+            def __init__(self):
+                self.uploads = []
+
+            def list(self, d=""):
+                return []
+
+            def download(self, remote, dst):
+                dst = Path(dst)
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(payload)
+                return dst
+
+            def upload(self, local, remote):
+                self.uploads.append((Path(local).name, remote))
+                return remote
+
+            def close(self):
+                pass
+
+        nas = _NAS()
+        task = T.create_task("example", [T.ImageRef(remote="photos/A.JPG")])
+
+        def factory(model_id, _cfg):
+            c = mock.MagicMock()
+            c.tag_images.side_effect = lambda images, **kw: M.TagResult(
+                image_path=str(images[0]), tags=["图"], description="",
+                model_id=model_id, model_display="N",
+                tagged_at="2026-12-08T23:30:00+08:00")
+            return c
+
+        with mock.patch.object(M, "client_for", side_effect=factory):
+            T.run_task(task, cfg=self.cfg, access=nas)
+        self.assertEqual([u[1] for u in nas.uploads], ["photos/A.JPG"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

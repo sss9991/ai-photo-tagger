@@ -127,6 +127,42 @@ def remote_sidecar_of(remote_path: str) -> str:
     return str(PurePosixPath(remote_path).with_suffix(".xmp"))
 
 
+# 只能用 sidecar 承载元数据的格式：改原文件有风险，且厂商容器不通用。
+# 与 xmp_tag.metadata_targets 的判断保持一致。
+SIDECAR_EXTS = {".xmp"} | set(X.RAW_EXTS) | {".tif", ".tiff", ".heic", ".webp"}
+
+
+def write_paths_for(local: Path, remote: Optional[str] = None) -> List[Path]:
+    """决定「这份结果该写到本地的哪些文件」。
+
+    关键：**按远程目标的格式判断，而不是本地副本的格式**。
+
+    远程 RAW 复用同名 JPG 打标时，本地只有一份 JPG 副本（数据来源），
+    真正的载体是 `.xmp`。若按本地 JPG 判断就会去改 JPG、并把它传回 NAS，
+    等于覆盖远程原图——这正是必须避免的事。
+
+    本地文件（remote 为空）仍按扩展名常规推断。
+    """
+    if remote:
+        from pathlib import PurePosixPath
+        ext = PurePosixPath(remote).suffix.lower()
+        if ext in SIDECAR_EXTS:
+            # 远程目标是 RAW/TIFF：本地写它的 sidecar，绝不改副本本身
+            return [local.with_suffix(".xmp")]
+        return X.metadata_targets(local)
+    return X.metadata_targets(local)
+
+
+def _read_tree_at(path: Path):
+    """按文件自身格式读取 XMP 树，用于写后校验。"""
+    ext = Path(path).suffix.lower()
+    if ext in (".jpg", ".jpeg"):
+        return X.read_xmp_tree_from_text(X.read_embedded_xmp(Path(path)))
+    if ext == ".png":
+        return X.read_xmp_tree_from_text(X.read_embedded_xmp_png(Path(path)))
+    return X.read_xmp(Path(path))[0]
+
+
 def apply_result(result: "TagResult", img: "ImageRef", *,
                  access: Optional[Any] = None,
                  overwrite_desc: bool = False,
@@ -154,7 +190,6 @@ def apply_result(result: "TagResult", img: "ImageRef", *,
     # 1. 读现有 XMP；没有就新建一份
     tree, existing, _old_desc = X.read_image_xmp(local_path)
     tree = tree if tree is not None else X._new_packet()
-
     # 2. 标签：先删旧 AI 标签，再合并新标签（人工标签保留）
     base = X.strip_ai(existing, prefix)
     merged = X.merge_keywords(base, result.tags, prefix)
@@ -168,15 +203,16 @@ def apply_result(result: "TagResult", img: "ImageRef", *,
     desc_node = X._ensure_desc(tree)
     _set_ai_meta(desc_node, result.model_id, result.model_display, result.tagged_at)
 
-    # 5. 写盘（JPEG/PNG 内嵌、RAW sidecar），内部逐份回读校验 + 失败回滚
-    #    先算出真实写入路径：write_image_xmp 返回的是「人类可读说明」，
-    #    远程上传要按路径判断，不能拿说明字符串去比。
-    written_paths = X.metadata_targets(local_path)
-    targets = X.write_image_xmp(local_path, tree)
+    # 5. 写盘：按**远程目标格式**决定写哪里（远程 RAW 只写 sidecar，不改本地 JPG 副本）。
+    #    write_image_xmp 返回「人类可读说明」；远程上传要按路径判断，
+    #    所以这里先算出真实路径，再把同一份列表传给写盘函数。
+    written_paths = write_paths_for(local_path, getattr(img, "remote", None))
+    targets = X.write_image_xmp(local_path, tree, targets=written_paths)
 
     # 6. 额外校验 AI 溯源字段确实写进去了（write_image_xmp 只校验 dc 字段）。
-    #    这里按「这张图自己的」载体回读，避免共享 sidecar 时读到同名邻居的标签。
-    back = read_own_xmp(local_path)
+    #    按「第一个实际写入位置」的格式回读：远程 RAW 场景写的是 sidecar，
+    #    此时不能去读本地 JPG 的内嵌（那里根本没有新标签）。
+    back = _read_tree_at(written_paths[0])
     got = read_ai_meta(back)
     want = {"model": result.model_id or "", "modelDisplay": result.model_display or "",
             "taggedAt": result.tagged_at or ""}
@@ -193,10 +229,17 @@ def apply_result(result: "TagResult", img: "ImageRef", *,
 
         # JPG/PNG 的 sidecar 里可能也有一份（本地副本从 NAS 下下来时就有），
         # 那种情况要一并回传；否则只回传图片本身。
+        from pathlib import PurePosixPath
+        remote_is_sidecar_only = PurePosixPath(remote).suffix.lower() in SIDECAR_EXTS
         remote_targets: List[str] = []
         for t in written_paths:
             t = Path(t)
             if t == local_path:
+                # 兜底保护：远程目标只能靠 sidecar 承载时，绝不能上传图片文件。
+                # 否则会用本地副本（可能还是个 JPG）覆盖 NAS 上的 RAW 原图。
+                if remote_is_sidecar_only:
+                    raise RuntimeError(
+                        f"拒绝上传图片文件到只支持 sidecar 的远程目标：{remote}")
                 # 内嵌改动 → 传图片文件本身
                 access.upload(local_path, remote)
                 remote_targets.append(remote)

@@ -244,7 +244,11 @@ python3 -m ai_tag.cli tag --model M --dir ~/Pictures/shoot -r --raw-only
 ```
 
 复用在**同一批次内也生效**：一批同时含 JPG 与 RAW 时，先处理 JPG 再处理 RAW。
-最终结果仍按输入顺序排列。NAS 远程 RAW 不做此复用，只对本地文件生效。
+最终结果仍按输入顺序排列。
+
+**NAS 远程 RAW 同样支持**：先在远程同目录找同名 JPG，命中就只下载那张 JPG
+（几十 KB～几 MB），**不下载 RAW**（动辄 30-50MB），更不会上传任何原始文件。
+因此远程目录的流量和耗时会大幅下降。
 
 详见 [upload-and-raw.md](upload-and-raw.md#复用同目录同名-jpg-的结果)。
 

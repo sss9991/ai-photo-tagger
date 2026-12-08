@@ -370,9 +370,15 @@ def keywords_and_description(root: Optional[ET.Element]) -> Tuple[List[str], str
     return kws, desc
 
 
-def write_image_xmp(img: Path, root: ET.Element) -> List[str]:
+def write_image_xmp(img: Path, root: ET.Element,
+                    targets: Optional[List[Path]] = None) -> List[str]:
     """
     把同一份 XMP 写到这张照片的全部目标，并逐份回读校验。
+
+    targets：显式指定要写的位置。默认按 `metadata_targets(img)` 推断。
+        需要显式传入的场景：本地副本是「替代素材」——比如用同名 JPG 代表
+        远程 RAW 打标时，本地只有 JPG 副本，但真正要写的是 `.xmp`（远程
+        RAW 的载体），此时必须写 sidecar 而不是改 JPG。
 
     返回实际写入位置说明。任何一步失败都会恢复原文件/原 sidecar，
     不留下半套新元数据。JPEG 备份只在函数运行期间存在，成功后删除。
@@ -390,11 +396,14 @@ def write_image_xmp(img: Path, root: ET.Element) -> List[str]:
     desc.set(f"{{{NS_XMP}}}MetadataDate",
              _dt.datetime.now().astimezone().isoformat(timespec="seconds"))
 
-    targets = metadata_targets(img)
+    targets = list(targets) if targets is not None else metadata_targets(img)
     body = ET.tostring(root, encoding="unicode")
     packet = XPACKET_HEAD + body + XPACKET_TAIL
 
-    old_sidecar = sidecar_path(img)
+    # 回滚基准取「本次真正要写的那个 sidecar」，而不是按 img 推断的——
+    # 用同名 JPG 代替远程 RAW 打标时，img 是 JPG，但要写/回滚的是 .xmp。
+    sidecar_targets = [t for t in targets if t.suffix.lower() == ".xmp"]
+    old_sidecar = sidecar_targets[0] if sidecar_targets else sidecar_path(img)
     sidecar_before = old_sidecar.read_bytes() if old_sidecar.exists() else None
     backup: Optional[Path] = None
     jpeg_original_mode = None

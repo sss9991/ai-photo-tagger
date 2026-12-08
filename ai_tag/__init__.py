@@ -11,7 +11,7 @@ ai_tag —— 图片 AI 打标签服务。
 快速开始见 README.md。
 """
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 from . import config, models, storage, tasks, writeback, xmp_tag  # noqa: F401
 from .config import Config, ConfigError, load  # noqa: F401

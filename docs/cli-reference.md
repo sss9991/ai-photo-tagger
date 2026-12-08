@@ -152,7 +152,8 @@ python3 -m ai_tag.cli tag --model M --dir ~/Pictures --recursive
 | 参数 | 说明 |
 |---|---|
 | `-r`, `--recursive` | 递归扫描所有子目录。不加时只处理指定目录这一层 |
-| `--include-raw` | 把相机源文件（RAW）也纳入打标范围；默认只扫 JPG/JPEG，源文件一律跳过 |
+| `--include-raw` | 把相机源文件（RAW）也纳入打标范围；默认只扫 JPG/JPEG，源文件一律跳过。与 `--raw-only` 互斥 |
+| `--raw-only` | **只处理相机源文件（RAW）**，跳过 JPG/JPEG 等非 RAW；与 `--include-raw` 互斥。未启用时保持原有逻辑 |
 | `--include-tagged` | 把已打标的图片也纳入（默认自动排除）；用于修正标签或换模型重打 |
 | `--dry-run` | 只列出将要处理的文件，不调模型、不写 XMP |
 | `--no-writeback` | 只打标签生成汇总 JSON，不回写照片 |
@@ -173,16 +174,20 @@ python3 -m ai_tag.cli tag --model M --dir ~/Pictures -r
 
 # 需要连相机源文件一起打标时，显式开启
 python3 -m ai_tag.cli tag --model M --dir ~/Pictures -r --include-raw
+
+# 只处理相机源文件，跳过 JPG/JPEG（与 --include-raw 互斥）
+python3 -m ai_tag.cli tag --model M --dir ~/Pictures -r --raw-only
 ```
 
 `--include-raw` 只是在 JPG/JPEG 的基础上**追加 RAW**，不会顺带把 PNG/TIFF/HEIC 拉进来。
+`--raw-only` 则相反——只收 RAW，把 JPG/JPEG 等全部跳过。两者互斥，同时传会报参数错误。
 跳过的 RAW 会在扫描后提示数量，例如：
 
 ```
-已排除 12 个相机源文件（ARW/NEF/CR2…）；如需一起打标，加 --include-raw
+已排除 12 个相机源文件（ARW/NEF/CR2…）；如需一起打标，加 --include-raw；如只处理源文件，加 --raw-only
 ```
 
-如果目录里全是 RAW、一张 JPG 都没有，会明确提示加 `--include-raw`，而不是只说
+如果目录里全是 RAW、一张 JPG 都没有，会明确提示加 `--include-raw` 或 `--raw-only`，而不是只说
 「没有找到可打标签的图片」。
 
 先不联网看会处理哪些文件：

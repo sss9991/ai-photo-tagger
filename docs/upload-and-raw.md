@@ -43,6 +43,7 @@
 
 > **先说扫描**：目录扫描默认只收 JPG/JPEG，RAW 不会被选中。要处理相机源文件，
 > 必须在 `tag` 命令上加 `--include-raw`。它只追加 RAW，不会把 PNG/TIFF/HEIC 拉进来。
+> 若只想处理相机源文件、跳过 JPG/JPEG，用 `--raw-only`（两者互斥）。
 > 扫描后若跳过了 RAW，命令行会提示数量。详见
 > [cli-reference.md](cli-reference.md#默认扫描范围只打标-jpgjpeg)。
 

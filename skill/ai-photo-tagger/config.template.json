@@ -6,6 +6,8 @@
       "api_key": "",
       "vision": true,
       "max_images_per_request": 1,
+      "max_retries": 2,
+      "retry_base": 0.5,
       "extra": {
         "temperature": 0.2
       }

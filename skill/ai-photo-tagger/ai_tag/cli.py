@@ -78,11 +78,16 @@ IMAGE_EXTS = X.IMAGE_EXTS
 DEFAULT_SCAN_EXTS = {".jpg", ".jpeg"}
 
 
-def scan_exts(include_raw: bool = False) -> set:
+def scan_exts(include_raw: bool = False, raw_only: bool = False) -> set:
     """返回目录扫描时允许的扩展名集合（均为小写）。
 
-    默认仅 JPG/JPEG；include_raw=True 时再加入相机源文件（RAW）。
+    - 默认：仅 JPG/JPEG；
+    - include_raw=True：JPG/JPEG 外加相机源文件（RAW）；
+    - raw_only=True：只收相机源文件（RAW），跳过 JPG/JPEG 等非 RAW。
+    raw_only 优先，且 CLI 层已限制它与 include_raw 不能同时传入。
     """
+    if raw_only:
+        return set(X.RAW_EXTS)
     exts = set(DEFAULT_SCAN_EXTS)
     if include_raw:
         exts |= X.RAW_EXTS
@@ -124,21 +129,23 @@ def _skip_file(name: str) -> bool:
 
 def _iter_local_images(root: Path, recursive: bool,
                        include_raw: bool = False,
-                       stats: Optional[ScanStats] = None) -> Iterable[Path]:
+                       stats: Optional[ScanStats] = None,
+                       raw_only: bool = False) -> Iterable[Path]:
     """遍历本地目录下需要打标的图片。
 
     recursive=False 时只扫当前一层（原有行为）；True 时递归所有子目录，
     并跳过隐藏目录与系统缩略图/回收站目录。
 
-    默认只收 JPG/JPEG；include_raw=True 时才把相机源文件（RAW）也收进来。
-    被默认规则跳过的 RAW 会记入 stats.raw_skipped，供 CLI 给出提示。
+    默认只收 JPG/JPEG；include_raw=True 时才把相机源文件（RAW）也收进来；
+    raw_only=True 时只收 RAW、跳过 JPG/JPEG。被默认规则跳过的 RAW 会记入
+    stats.raw_skipped，供 CLI 给出提示。
     """
     if not root.exists():
         raise FileNotFoundError(f"目录不存在：{root}")
     if not root.is_dir():
         raise NotADirectoryError(f"不是目录：{root}")
 
-    allowed = scan_exts(include_raw)
+    allowed = scan_exts(include_raw, raw_only)
 
     if recursive:
         for dirpath, dirnames, filenames in os.walk(root):
@@ -166,7 +173,8 @@ def _iter_remote_images(access: "S.FileAccess", remote_dir: str,
                         recursive: bool,
                         on_scan: Optional[Callable[[int, str], None]] = None,
                         include_raw: bool = False,
-                        stats: Optional[ScanStats] = None
+                        stats: Optional[ScanStats] = None,
+                        raw_only: bool = False
                         ) -> Iterable["S.RemoteFile"]:
     """遍历 NAS 远程目录下需要打标的图片。
 
@@ -174,12 +182,13 @@ def _iter_remote_images(access: "S.FileAccess", remote_dir: str,
     子目录，跳过隐藏目录与系统缩略图/回收站目录。on_scan(已找到数, 当前目录)
     用于给调用方做扫描进度提示。
 
-    过滤规则与本地扫描一致：默认只收 JPG/JPEG，RAW 需 include_raw=True。
+    过滤规则与本地扫描一致：默认只收 JPG/JPEG，RAW 需 include_raw=True，
+    raw_only=True 时只收 RAW。
     """
     base = (remote_dir or "").strip("/")
     queue = [base]
     found = 0
-    allowed = scan_exts(include_raw)
+    allowed = scan_exts(include_raw, raw_only)
     while queue:
         cur = queue.pop(0)
         if on_scan:
@@ -385,7 +394,8 @@ def cmd_tag(args):
         print(f"扫描本地目录 {root} —— {mode}")
         try:
             for p in _iter_local_images(root, args.recursive,
-                                        args.include_raw, scan_stats):
+                                        args.include_raw, scan_stats,
+                                        raw_only=args.raw_only):
                 images.append(T.ImageRef(local=str(p)))
         except (FileNotFoundError, NotADirectoryError) as exc:
             print(f"错误：{exc}", file=sys.stderr)
@@ -411,7 +421,8 @@ def cmd_tag(args):
             for f in _iter_remote_images(access, args.remote,
                                          args.recursive, on_scan=_on_scan,
                                          include_raw=args.include_raw,
-                                         stats=scan_stats):
+                                         stats=scan_stats,
+                                         raw_only=args.raw_only):
                 images.append(T.ImageRef(remote=f.path))
         except S.StorageError as exc:
             print(f"NAS 操作失败：{exc}", file=sys.stderr)
@@ -422,9 +433,9 @@ def cmd_tag(args):
                 sys.stdout.flush()
             access.close()
 
-    if scan_stats.raw_skipped:
+    if scan_stats.raw_skipped and not args.raw_only:
         print(f"已排除 {scan_stats.raw_skipped} 个相机源文件（ARW/NEF/CR2…）；"
-              "如需一起打标，加 --include-raw")
+              "如需一起打标，加 --include-raw；如只处理源文件，加 --raw-only")
 
     # 去重过滤：XMP 是事实源，索引只是缓存。已打标图片默认排除，
     # 同一 media_id 的副本只保留一个代表。--include-tagged 可显式重打。
@@ -463,8 +474,12 @@ def cmd_tag(args):
         print("没有找到可打标签的图片", file=sys.stderr)
         if not args.recursive:
             print("提示：如果图片都在子目录里，加上 --recursive 递归扫描", file=sys.stderr)
-        if scan_stats.raw_skipped and not args.include_raw:
-            print("提示：目录里只有相机源文件，加 --include-raw 才能打标", file=sys.stderr)
+        if scan_stats.raw_skipped and not args.include_raw and not args.raw_only:
+            print("提示：目录里只有相机源文件，加 --include-raw 或 --raw-only 才能打标",
+                  file=sys.stderr)
+        if args.raw_only:
+            print("提示：--raw-only 只处理相机源文件；如目录里是 JPG，请去掉该参数",
+                  file=sys.stderr)
         if selection.skipped and any(v.status == D.STATUS_TAGGED
                                      for v in selection.skipped):
             print("提示：候选图都已打标，加 --include-tagged 可重新打标", file=sys.stderr)
@@ -784,9 +799,13 @@ def build_parser():
     t.add_argument("-r", "--recursive", action="store_true",
                    help="递归扫描指定目录及其所有子目录（本地与 NAS 都支持）；"
                         "不加时只处理该目录这一层的图片")
-    t.add_argument("--include-raw", action="store_true",
-                   help="把相机源文件（ARW/NEF/CR2/CR3/DNG 等）也纳入打标范围；"
-                        "默认只扫描 JPG/JPEG，源文件一律跳过")
+    raw_g = t.add_mutually_exclusive_group()
+    raw_g.add_argument("--include-raw", action="store_true",
+                       help="把相机源文件（ARW/NEF/CR2/CR3/DNG 等）也纳入打标范围；"
+                            "默认只扫描 JPG/JPEG，源文件一律跳过")
+    raw_g.add_argument("--raw-only", action="store_true",
+                       help="只处理相机源文件（RAW），跳过 JPG/JPEG 等非 RAW；"
+                            "与 --include-raw 互斥；未启用时保持原有扫描逻辑")
     t.add_argument("--include-tagged", action="store_true",
                    help="把已打标的图片也纳入（默认自动排除）；用于修正标签或换模型重打")
     t.add_argument("--dry-run", action="store_true")

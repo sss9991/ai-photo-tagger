@@ -187,7 +187,9 @@ RAW  → [sidecar]
 3. **共享资源加锁**：
    - SQLite 索引（`dedup.Index`）用可重入锁串行化所有读写，连接设 `check_same_thread=False`；
    - SMB 访问器（`storage.SambaAccess`）用可重入锁串行化下载/上传/列目录——SMB 连接不是线程安全的。
-4. **限流退避**：HTTP 层对 429/5xx 做指数退避重试（默认最多 3 次），4xx 其余错误不重试。
+4. **失败重试**：HTTP 层对任何非 200 响应都视为失败并自动重试，默认额外再试 2 次
+   （配置 `max_retries`），指数退避、遵循 `Retry-After`；重试成功按成功处理，
+   耗尽后错误信息带上状态码与重试次数。
 
 `concurrency=1` 时走串行路径，行为与旧版完全一致（含 `start`/`done` 交替回调）。上限 32，
 防止误填拖垮网关。并发不改变 token 成本，真正省钱的是缩略图（`max_edge`）。

@@ -1670,12 +1670,12 @@ class ConcurrencyTest(unittest.TestCase):
                     client.tag_images([p])
         self.assertIn("429", str(ctx.exception))
 
-    def test_no_retry_on_400(self):
-        """400 类错误不重试——服务 ID 不存在重试也没用。"""
+    def test_retry_on_400_non_200(self):
+        """400 也是非 200，按新规则同样重试（用户要求：任何非 200 都重试）。"""
         client = M.OpenAIChatClient({
             "id": "m", "endpoint": "https://x.test/v1",
             "api_key": "k", "vision": True,
-            "max_retries": 3, "retry_base": 0,
+            "max_retries": 2, "retry_base": 0,
         })
         calls = {"n": 0}
 
@@ -1690,10 +1690,182 @@ class ConcurrencyTest(unittest.TestCase):
             p = Path(d) / "a.jpg"
             self._real_image(p)
             with mock.patch.object(M.urllib.request, "urlopen",
-                                   side_effect=make_400):
+                                   side_effect=make_400), \
+                 mock.patch.object(M.time, "sleep"):
+                with self.assertRaises(M.ModelError) as ctx:
+                    client.tag_images([p])
+        # 首次 + 额外 2 次 = 共 3 次请求
+        self.assertEqual(calls["n"], 3)
+        self.assertIn("400", str(ctx.exception))
+        self.assertIn("重试 2 次", str(ctx.exception))
+
+    def test_default_max_retries_is_two(self):
+        """默认额外重试 2 次：不配置时共 3 次请求。"""
+        client = M.OpenAIChatClient({
+            "id": "m", "endpoint": "https://x.test/v1",
+            "api_key": "k", "vision": True, "retry_base": 0,
+        })
+        self.assertEqual(client.max_retries, 2)
+        calls = {"n": 0}
+
+        def make_500(req=None, timeout=None):
+            calls["n"] += 1
+            err = urllib.error.HTTPError(
+                "https://x.test/v1/chat/completions", 500, "err", {}, None)
+            err.read = lambda: b"{}"
+            raise err
+
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "a.jpg"
+            self._real_image(p)
+            with mock.patch.object(M.urllib.request, "urlopen",
+                                   side_effect=make_500), \
+                 mock.patch.object(M.time, "sleep"):
                 with self.assertRaises(M.ModelError):
                     client.tag_images([p])
-        self.assertEqual(calls["n"], 1)
+        self.assertEqual(calls["n"], 3)
+
+    def test_max_retries_configurable(self):
+        """配置可改重试次数：设为 5 时共 6 次请求；设为 0 时只请求 1 次。"""
+        def run_with(retries):
+            client = M.OpenAIChatClient({
+                "id": "m", "endpoint": "https://x.test/v1",
+                "api_key": "k", "vision": True,
+                "max_retries": retries, "retry_base": 0,
+            })
+            calls = {"n": 0}
+
+            def make_503(req=None, timeout=None):
+                calls["n"] += 1
+                err = urllib.error.HTTPError(
+                    "https://x.test/v1/chat/completions", 503, "err", {}, None)
+                err.read = lambda: b"{}"
+                raise err
+
+            with tempfile.TemporaryDirectory() as d:
+                p = Path(d) / "a.jpg"
+                self._real_image(p)
+                with mock.patch.object(M.urllib.request, "urlopen",
+                                       side_effect=make_503), \
+                     mock.patch.object(M.time, "sleep"):
+                    with self.assertRaises(M.ModelError):
+                        client.tag_images([p])
+            return calls["n"]
+
+        self.assertEqual(run_with(5), 6)
+        self.assertEqual(run_with(0), 1)
+
+    def test_retry_success_treated_as_success(self):
+        """前两次非 200、第三次成功：按成功处理，返回正常结果。"""
+        client = M.OpenAIChatClient({
+            "id": "m", "endpoint": "https://x.test/v1",
+            "api_key": "k", "vision": True,
+            "max_retries": 3, "retry_base": 0,
+        })
+        ok = json.dumps({"choices": [{"message": {"content":
+            '{"tags": ["成功"], "description": "ok"}'}}]}).encode()
+        calls = {"n": 0}
+
+        def flaky(req=None, timeout=None):
+            calls["n"] += 1
+            if calls["n"] <= 2:
+                err = urllib.error.HTTPError(
+                    "https://x.test/v1/chat/completions", 502, "bad gateway", {}, None)
+                err.read = lambda: b"<html>502</html>"
+                raise err
+            return io.BytesIO(ok)
+
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "a.jpg"
+            self._real_image(p)
+            with mock.patch.object(M.urllib.request, "urlopen",
+                                   side_effect=flaky), \
+                 mock.patch.object(M.time, "sleep"):
+                result = client.tag_images([p])
+        self.assertEqual(calls["n"], 3)
+        self.assertEqual(result.tags, ["成功"])
+
+    def test_failure_record_in_task_summary(self):
+        """重试耗尽后，失败被记入任务 failures，且错误信息可读。"""
+        cfg = C.Config()
+        with tempfile.TemporaryDirectory() as d:
+            cfg.output_dir = str(Path(d) / "out")
+            cfg.concurrency = 1
+            p = Path(d) / "bad.jpg"
+            self._real_image(p)
+            task = T.create_task("example", [T.ImageRef(local=str(p))])
+
+            def factory(model_id, _cfg):
+                c = mock.MagicMock()
+                c.tag_images.side_effect = M.ModelError(
+                    "模型 example 返回 HTTP 503，重试 2 次后仍失败：busy")
+                return c
+
+            with mock.patch.object(M, "client_for", side_effect=factory):
+                T.run_task(task, cfg=cfg, writeback=False)
+            self.assertEqual(len(task.failures), 1)
+            self.assertEqual(len(task.results), 0)
+            summary = json.loads(Path(task.summary_path).read_text(encoding="utf-8"))
+            self.assertEqual(summary["failed"], 1)
+            self.assertIn("503", summary["failures"][0]["error"])
+            self.assertIn("重试 2 次", summary["failures"][0]["error"])
+
+
+class RawOnlyTest(unittest.TestCase):
+    """--raw-only：只处理相机源文件，跳过 JPG/JPEG；未启用时行为不变。"""
+
+    def setUp(self):
+        from ai_tag import cli as CLI
+        self.CLI = CLI
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        for n in ("a.jpg", "b.JPG", "c.jpeg", "d.ARW", "e.NEF", "f.CR2", "g.png"):
+            (self.root / n).write_bytes(n.encode())
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _names(self, **kw):
+        return sorted(p.name for p in self.CLI._iter_local_images(
+            self.root, False, **kw))
+
+    def test_default_only_jpg(self):
+        self.assertEqual(self._names(), ["a.jpg", "b.JPG", "c.jpeg"])
+
+    def test_include_raw_adds_raw(self):
+        self.assertEqual(self._names(include_raw=True),
+                         sorted(["a.jpg", "b.JPG", "c.jpeg",
+                                 "d.ARW", "e.NEF", "f.CR2"]))
+
+    def test_raw_only_skips_jpg(self):
+        self.assertEqual(self._names(raw_only=True), ["d.ARW", "e.NEF", "f.CR2"])
+
+    def test_raw_only_excludes_png(self):
+        self.assertNotIn("g.png", self._names(raw_only=True))
+
+    def test_raw_only_beats_include_raw_in_scan_exts(self):
+        # CLI 层是互斥参数，这里验证 scan_exts 的兜底优先规则
+        exts = self.CLI.scan_exts(include_raw=True, raw_only=True)
+        self.assertNotIn(".jpg", exts)
+        self.assertIn(".arw", exts)
+
+    def test_parser_mutually_exclusive(self):
+        ap = self.CLI.build_parser()
+        with self.assertRaises(SystemExit):
+            ap.parse_args(["tag", "--model", "M", "--dir", "/tmp",
+                           "--include-raw", "--raw-only"])
+
+    def test_parser_accepts_raw_only(self):
+        ap = self.CLI.build_parser()
+        args = ap.parse_args(["tag", "--model", "M", "--dir", "/tmp", "--raw-only"])
+        self.assertTrue(args.raw_only)
+        self.assertFalse(args.include_raw)
+
+    def test_local_and_nas_consistent(self):
+        """远程扫描用同一套 scan_exts，保证本地与 NAS 规则一致。"""
+        self.assertEqual(self.CLI.scan_exts(raw_only=True), set(
+            {".arw", ".sr2", ".srf", ".cr2", ".cr3", ".nef", ".nrw", ".raf",
+             ".orf", ".rw2", ".pef", ".dng", ".3fr", ".iiq", ".rwl", ".x3f"}))
 
 
 if __name__ == "__main__":

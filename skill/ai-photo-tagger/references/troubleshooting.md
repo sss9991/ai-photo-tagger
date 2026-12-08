@@ -35,6 +35,12 @@ python3 "$SKILL_DIR/scripts/ai_tag_cli.py" models -v
 python3 "$SKILL_DIR/scripts/ai_tag_cli.py" tag --model M --dir ~/Pictures -r --include-raw
 ```
 
+只想处理相机源文件、跳过 JPG/JPEG 时用 `--raw-only`（与 `--include-raw` 互斥）：
+
+```bash
+python3 "$SKILL_DIR/scripts/ai_tag_cli.py" tag --model M --dir ~/Pictures -r --raw-only
+```
+
 `--include-raw` 只追加 RAW，不会顺带扫描 PNG/TIFF/HEIC。如果目录里全是 RAW，
 不加这个参数会报「没有找到可打标签的图片」并给出同样提示。
 

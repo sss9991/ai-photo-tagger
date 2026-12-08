@@ -20,7 +20,7 @@
 | `python3 -m ai_tag.cli <子命令> [参数]` | `python3 -m ai_tag.cli models` | 推荐方式，仓库根目录运行 | 跨平台 |
 | `python3 ai_tag/cli.py <子命令> [参数]` | `python3 ai_tag/cli.py models` | 直接运行文件 | 跨平台 |
 | `ai-tag <子命令> [参数]` | `ai-tag models` | 包安装后的入口，来自 `pyproject.toml` 的 `[project.scripts]` | 跨平台 |
-| `python3 -m ai_tag.cli --version` | 输出 `ai_tag 1.3.0` | 版本自证，确认跑的是哪一版 | 跨平台 |
+| `python3 -m ai_tag.cli --version` | 输出 `ai_tag 1.4.0` | 版本自证，确认跑的是哪一版 | 跨平台 |
 
 子命令与参数速查：
 
@@ -35,7 +35,8 @@
 | | `--dir` | 二选一 | 本地目录 |
 | | `--remote` | 二选一 | NAS 远程目录，相对 share 根 |
 | | `-r`, `--recursive` | 否 | 递归扫描所有子目录；不加只处理这一层 |
-| | `--include-raw` | 否 | 把相机源文件（ARW/NEF/CR2/CR3/DNG 等）也纳入；默认只扫 JPG/JPEG |
+| | `--include-raw` | 否 | 把相机源文件（ARW/NEF/CR2/CR3/DNG 等）也纳入；默认只扫 JPG/JPEG。与 `--raw-only` 互斥 |
+| | `--raw-only` | 否 | 只处理相机源文件，跳过 JPG/JPEG 等；与 `--include-raw` 互斥 |
 | | `--include-tagged` | 否 | 把已打标的图片也纳入；默认自动排除 |
 | | `--dry-run` | 否 | 只列出将处理的文件，不调模型、不写 XMP |
 | | `--max-size`, `--max-size-edge` | 否 | 缩略图长边上限；`original` / `0` 为原尺寸，默认取配置（1536） |
@@ -53,6 +54,7 @@
 python3 -m ai_tag.cli doctor
 python3 -m ai_tag.cli tag --model M --dir ~/Pictures -r --dry-run
 python3 -m ai_tag.cli tag --model M --dir ~/Pictures -r --include-raw
+python3 -m ai_tag.cli tag --model M --dir ~/Pictures -r --raw-only
 python3 -m ai_tag.cli tag --model M --dir ~/Pictures -r --max-size 1024
 python3 -m ai_tag.cli tag --model M --remote photos/2026 -r
 python3 -m ai_tag.cli status --dir ~/Pictures -r

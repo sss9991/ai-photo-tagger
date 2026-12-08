@@ -115,9 +115,10 @@ class OpenAIChatClient:
         self.max_images = int(model_cfg.get("max_images_per_request", 1))
         self.extra = model_cfg.get("extra", {}) or {}
         self.timeout = int(model_cfg.get("timeout", 120))
-        # 并发打标时网关可能返回 429/5xx。默认做有限次数的指数退避重试，
-        # 避免瞬时限流直接判失败。次数/基数可通过模型配置覆盖；设为 0 关闭。
-        self.max_retries = max(0, int(model_cfg.get("max_retries", 3)))
+        # 打标请求返回任何非 200 状态码都视为失败并自动重试。
+        # max_retries = 首次失败后「额外再试」的次数，默认 2（即最多共 3 次请求）；
+        # 可在模型配置里覆盖；设为 0 表示不重试。retry_base 是退避基数（秒）。
+        self.max_retries = max(0, int(model_cfg.get("max_retries", 2)))
         self.retry_base = max(0.0, float(model_cfg.get("retry_base", 0.5)))
 
         if not self.endpoint:
@@ -132,36 +133,46 @@ class OpenAIChatClient:
         return self.endpoint + "/chat/completions"
 
     def _post_with_retry(self, req: "urllib.request.Request") -> dict:
-        """发 POST 并对可重试错误做指数退避。
+        """发 POST；任何非 200 响应都视为失败并自动重试。
 
-        只重试 429（限流）与 5xx（服务端瞬时故障），4xx 其余错误不重试——
-        例如 400004 服务 ID 不存在，重试一百次也不会成功，只会浪费额度。
-        每次重试等待 base * 2^n 秒，并尊重服务端的 Retry-After 头。
-        重试耗尽后抛出与原来一致的 ModelError，错误语义不变。
+        重试规则：
+          - HTTP 非 200（4xx/5xx/3xx 等）：一律视为失败并重试，遵循 Retry-After；
+          - 网络错误、非 JSON 响应：同样重试；
+          - 重试次数 = max_retries（额外再试次数，默认 2），退避 base * 2^n 秒。
+        重试成功即按成功处理；重试耗尽后抛 ModelError，错误信息带上状态码与
+        实际尝试次数，便于在任务失败记录里明确定位。
         """
         attempt = 0
         while True:
+            reason = ""
+            detail = ""
+            retry_after = None
             try:
                 with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                    return json.loads(resp.read().decode("utf-8"))
+                    # urllib 对非 200 通常已抛 HTTPError。这里只兜「明确给出
+                    # 整数 status 且非 200」的自定义响应；拿不到 status 时按 200
+                    # 处理，避免 mock / 精简响应对象被误判。
+                    raw_status = getattr(resp, "status", None)
+                    code = raw_status if isinstance(raw_status, int) else 200
+                    body = resp.read().decode("utf-8", "replace")
+                    if code == 200:
+                        return json.loads(body)
+                    reason = f"返回 HTTP {code}"
+                    detail = body[:300]
             except urllib.error.HTTPError as exc:
-                code = int(exc.code)
-                detail = exc.read().decode("utf-8", "replace")
-                retryable = code == 429 or 500 <= code < 600
-                if not retryable or attempt >= self.max_retries:
-                    raise ModelError(
-                        f"模型 {self.id} 返回 HTTP {code}: {detail[:300]}") from exc
-                delay = self._retry_delay(attempt, exc.headers.get("Retry-After"))
+                reason = f"返回 HTTP {int(exc.code)}"
+                detail = exc.read().decode("utf-8", "replace")[:300]
+                retry_after = exc.headers.get("Retry-After")
             except urllib.error.URLError as exc:
-                if attempt >= self.max_retries:
-                    raise ModelError(f"调用模型 {self.id} 网络错误：{exc.reason}") from exc
-                delay = self._retry_delay(attempt, None)
+                reason = f"网络错误：{exc.reason}"
             except json.JSONDecodeError as exc:
-                # 响应不是 JSON：可能是网关返回的 HTML 错误页，重试一次；
-                # 持续非 JSON 则按原语义报错。
-                if attempt >= self.max_retries:
-                    raise ModelError(f"模型 {self.id} 响应不是合法 JSON：{exc}") from exc
-                delay = self._retry_delay(attempt, None)
+                reason = f"响应不是合法 JSON：{exc}"
+
+            # 走到这里说明本次尝试失败（reason 非空），统一判断是否重试。
+            if attempt >= self.max_retries:
+                raise ModelError(
+                    f"模型 {self.id} {reason}，重试 {attempt} 次后仍失败：{detail}")
+            delay = self._retry_delay(attempt, retry_after)
             attempt += 1
             time.sleep(delay)
 

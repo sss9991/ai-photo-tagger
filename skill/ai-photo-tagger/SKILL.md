@@ -7,7 +7,7 @@ description_zh: "用视觉大模型批量给照片打标签，并把关键词、
 description_en: "Batch tag photos with vision LLMs and write the tags back into XMP metadata readable by Lightroom, Bridge and digiKam."
 category: "media"
 author: "Schumi"
-version: "1.3.0"
+version: "1.4.0"
 ---
 
 # AI 照片打标
@@ -149,8 +149,15 @@ python3 "$SKILL_DIR/scripts/ai_tag_cli.py" tag \
   --model vision --dir ~/Pictures/wedding --recursive --include-raw --dry-run
 ```
 
-`--include-raw` 只追加 RAW，不会把 PNG/TIFF/HEIC 也拉进来。扫描后若打印
-「已排除 N 个相机源文件」，要先问用户是否需要纳入，再决定是否真跑。
+`--include-raw` 只追加 RAW，不会把 PNG/TIFF/HEIC 也拉进来。若用户**只想处理相机源文件**、
+跳过 JPG/JPEG，用 `--raw-only`（与 `--include-raw` 互斥）：
+
+```bash
+python3 "$SKILL_DIR/scripts/ai_tag_cli.py" tag \
+  --model vision --dir ~/Pictures/wedding --recursive --raw-only --dry-run
+```
+
+扫描后若打印「已排除 N 个相机源文件」，要先问用户是否需要纳入，再决定是否真跑。
 
 如果张数特别大（比如 > 500），主动提醒费用并建议先小范围试：
 
@@ -230,7 +237,8 @@ python3 "$SKILL_DIR/scripts/ai_tag_cli.py" tag --model vision \
 | `-r`, `--recursive` | 递归所有子目录 |
 | `--dry-run` | 只列文件，不调模型、不写盘，并打印跳过统计 |
 | `--include-tagged` | 把已打标图片也纳入（默认排除）；仅用于修正标签或换模型重打 |
-| `--include-raw` | 把相机源文件也纳入（默认只扫 JPG/JPEG） |
+| `--include-raw` | 把相机源文件也纳入（默认只扫 JPG/JPEG）；与 `--raw-only` 互斥 |
+| `--raw-only` | 只处理相机源文件，跳过 JPG/JPEG；与 `--include-raw` 互斥 |
 | `--no-writeback` | 只打标不写 XMP（只出汇总 JSON） |
 | `--overwrite-desc` | 用 AI 描述覆盖已有描述（默认只在为空时写） |
 | `--model NAME` | 用哪个已配置的模型 |

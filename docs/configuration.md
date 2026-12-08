@@ -81,6 +81,8 @@ python3 -m ai_tag.cli models --verbose
 | `api_key` | 留空则从环境变量读 |
 | `vision` | 是否支持视觉输入；`false` 时调 `tag_images` 会直接报错而不是发无效请求 |
 | `max_images_per_request` | 单次请求最多几张图，默认 1 |
+| `max_retries` | 请求返回非 200 时的**额外重试次数**，默认 2（最多共 3 次请求）；设 0 关闭 |
+| `retry_base` | 退避基数（秒），默认 0.5；实际等待 = base × 2^重试序号，遵循 `Retry-After` |
 | `extra` | 透传给 API 的额外参数，如 `temperature` |
 
 ### nas
@@ -101,7 +103,7 @@ python3 -m ai_tag.cli models --verbose
 | 字段 | 默认 | 说明 |
 |---|---|---|
 | `batch_size` | 8 | 预留，当前逐张处理 |
-| `concurrency` | 5 | 并发打标线程数（1～32）；`1` 为串行。调高前确认网关不限流，撞 429 会自动退避重试 |
+| `concurrency` | 5 | 并发打标线程数（1～32）；`1` 为串行。调高前确认网关不限流，非 200 会自动重试 |
 | `max_edge` | `1536` | 上传前缩略图长边上限（像素）。设 `0` 或 `null` 表示原尺寸 |
 | `output_dir` | `output` | 结果汇总 JSON 与临时文件目录 |
 | `index_db` | `""` | 去重状态索引位置。留空用 `~/.ai_photo_tagger/index.sqlite3`；环境变量 `AITAG_INDEX_DB` 优先 |

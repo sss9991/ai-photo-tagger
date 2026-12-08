@@ -32,7 +32,8 @@
 - **NAS 写入原子化**：先写临时文件再原子替换，断网不会损坏原图
 - **递归扫描**：一条命令扫完整棵目录树，自动跳过 `@eaDir`、`#recycle` 等系统垃圾目录
 - **默认只打标 JPG/JPEG**：`.jpg` `.jpeg` 大小写不敏感，相机源文件默认排除；
-  需要时用 `--include-raw` 显式纳入（本地与 NAS 一致）
+  需要时用 `--include-raw` 显式纳入、或用 `--raw-only` 只处理相机源文件（本地与 NAS 一致）
+- **失败自动重试**：任何非 HTTP 200 响应都视为失败并自动重试，默认额外再试 2 次（配置 `max_retries`）
 - **自动排除已打标图片**：`media_id` 内容判重 + XMP 权威判定，重复导入不重复扣费
 - **本地状态索引**：SQLite 缓存打标状态，`status` / `reindex` 可查看与重建
 - **实时进度**：总数 / 百分比 / 已完成 / 成功 / 失败 / 剩余 / 预计剩余，同一行刷新
@@ -186,6 +187,12 @@ python3 -m ai_tag.cli tag --model M --dir ~/Pictures -r --include-raw --dry-run
 （零依赖），找不到再用 rawpy 解码。打标结果写同名 `.xmp` sidecar，
 **原文件一个字节都不改**。`--include-raw` 只追加 RAW，不会把 PNG/TIFF/HEIC 拉进来。
 
+**只处理相机源文件**时加 `--raw-only`，会跳过 JPG/JPEG 等非 RAW（与 `--include-raw` 互斥）：
+
+```bash
+python3 -m ai_tag.cli tag --model M --dir ~/Pictures -r --raw-only --dry-run
+```
+
 详见 [docs/upload-and-raw.md](docs/upload-and-raw.md) 与
 [docs/cli-reference.md](docs/cli-reference.md)。
 
@@ -283,7 +290,8 @@ python3 tools/verify_upload_size.py
 ## 已知限制
 
 - **一次只发一张图**：主流视觉模型对单次多图的分辨能力不稳，逐张调用结果更可靠，代价是请求数多。
-- **多张图并行处理**：默认 `concurrency=5`，5 张图同时调模型；撞 429/5xx 会自动退避重试。网关扛不住可调小，设 `1` 即串行。并发不改变 token 成本。
+- **多张图并行处理**：默认 `concurrency=5`，5 张图同时调模型。网关扛不住可调小，设 `1` 即串行。并发不改变 token 成本。
+- **失败重试有上限**：任何非 200 都重试，默认额外再试 2 次（`max_retries`）。重试仍失败会记为明确失败记录，不做无限重试。
 - **大图会拖慢速度**：base64 直接把原图传给模型，40MB 的 RAW 转出的 JPEG 会明显变慢。建议对 RAW 先导出一份 JPEG 用于打标。
 - **HEIC 内嵌写入未实现**：目前走 sidecar。原因是 HEIC 容器结构复杂，写坏了整张图就废了。
 

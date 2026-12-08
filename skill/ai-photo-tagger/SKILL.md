@@ -7,7 +7,7 @@ description_zh: "用视觉大模型批量给照片打标签，并把关键词、
 description_en: "Batch tag photos with vision LLMs and write the tags back into XMP metadata readable by Lightroom, Bridge and digiKam."
 category: "media"
 author: "Schumi"
-version: "1.5.1"
+version: "1.5.2"
 ---
 
 # AI 照片打标

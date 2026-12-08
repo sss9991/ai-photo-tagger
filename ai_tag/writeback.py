@@ -117,6 +117,16 @@ def read_own_xmp(path: Path):
     return X.read_image_xmp(path)[0]
 
 
+def remote_sidecar_of(remote_path: str) -> str:
+    """远程图片对应的 sidecar 相对路径（POSIX，换扩展名为 .xmp）。
+
+    NAS 路径必须用 PurePosixPath 处理：Windows 上拿 Path 会把 `/` 当分隔符
+    之外的语义，`with_suffix` 结果也不可靠。
+    """
+    from pathlib import PurePosixPath
+    return str(PurePosixPath(remote_path).with_suffix(".xmp"))
+
+
 def apply_result(result: "TagResult", img: "ImageRef", *,
                  access: Optional[Any] = None,
                  overwrite_desc: bool = False,
@@ -129,6 +139,13 @@ def apply_result(result: "TagResult", img: "ImageRef", *,
     access ：NAS 访问器，仅远程图需要。
 
     返回 WritebackResult。任何写盘失败都会抛出异常（由调用方决定如何记录）。
+
+    远程图的回写原则是「**只上传真正被改动的那个载体**」：
+
+    - JPEG/PNG：改动发生在图片文件自身（内嵌 XMP），上传图片；
+    - RAW/TIFF 等：改动发生在同名 sidecar，**只上传 sidecar**，
+      绝不上传原图——否则会用下载副本覆盖 NAS 上的原文件，把它的
+      mtime / inode / 创建时间全部改掉，而 sidecar 反而没传上去。
     """
     local_path = Path(result.image_path)
     if not local_path.exists():
@@ -152,6 +169,9 @@ def apply_result(result: "TagResult", img: "ImageRef", *,
     _set_ai_meta(desc_node, result.model_id, result.model_display, result.tagged_at)
 
     # 5. 写盘（JPEG/PNG 内嵌、RAW sidecar），内部逐份回读校验 + 失败回滚
+    #    先算出真实写入路径：write_image_xmp 返回的是「人类可读说明」，
+    #    远程上传要按路径判断，不能拿说明字符串去比。
+    written_paths = X.metadata_targets(local_path)
     targets = X.write_image_xmp(local_path, tree)
 
     # 6. 额外校验 AI 溯源字段确实写进去了（write_image_xmp 只校验 dc 字段）。
@@ -163,13 +183,34 @@ def apply_result(result: "TagResult", img: "ImageRef", *,
     if got != want:
         raise RuntimeError(f"AI 溯源字段回读不一致：期望 {want}，实际 {got}")
 
-    # 7. 远程图上传回 NAS
+    # 7. 远程图上传回 NAS —— 只传被改动的载体
     wb = WritebackResult(image=img.local or img.remote or str(local_path),
                          targets=targets)
     if getattr(img, "remote", None):
         if access is None:
             raise RuntimeError("回写远程图需要 NAS 访问层（access）")
-        access.upload(local_path, img.remote)
+        remote = str(img.remote)
+
+        # JPG/PNG 的 sidecar 里可能也有一份（本地副本从 NAS 下下来时就有），
+        # 那种情况要一并回传；否则只回传图片本身。
+        remote_targets: List[str] = []
+        for t in written_paths:
+            t = Path(t)
+            if t == local_path:
+                # 内嵌改动 → 传图片文件本身
+                access.upload(local_path, remote)
+                remote_targets.append(remote)
+            else:
+                # sidecar 改动 → 传到 NAS 上的同名 .xmp，不碰原图
+                dst = remote_sidecar_of(remote)
+                access.upload(t, dst)
+                remote_targets.append(dst)
+
+        if not remote_targets:      # 理论上不会发生，防御性兜底
+            raise RuntimeError(f"没有可上传的回写目标：{written_paths}")
+
         wb.uploaded = True
-        wb.remote = img.remote
+        wb.remote = remote
+        # 远程场景下 targets 展示 NAS 路径：本地临时副本路径对用户没有意义
+        wb.targets = remote_targets
     return wb

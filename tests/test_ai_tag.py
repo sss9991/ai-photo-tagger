@@ -14,6 +14,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -1569,6 +1570,7 @@ class ConcurrencyTest(unittest.TestCase):
                 r = mock.MagicMock()
                 r.targets = ["JPEG 内嵌 XMP"]
                 r.uploaded = False
+                r.remote = ""          # 本地图：没有远程路径
                 return r
 
             with D.Index(db) as idx:
@@ -2254,6 +2256,206 @@ class RawFileUntouchedTest(unittest.TestCase):
                          ".DSC001.JPG.tmp")
         self.assertNotEqual(_X._tmp_beside(Path("/p/DSC001.JPG")).name,
                             _X._tmp_beside(Path("/p/DSC001.PNG")).name)
+
+
+class RemoteWritebackTest(unittest.TestCase):
+    """远程（NAS）回写：只上传真正被改动的载体。
+
+    v1.5.0 及以前，远程分支无脑上传下载副本 `local_path`：
+    RAW 的改动其实在 sidecar 上，结果 NAS 上**没有 .xmp**，而原 ARW 被
+    下载副本覆盖（mtime / inode / 创建时间全变最新）。JPG/PNG 因为改动
+    就在文件自身，反而是对的——所以这个 bug 只在 NAS 处理 RAW 时暴露。
+    """
+
+    REMOTE = "photos/2026/DSC001"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.nas = self.root / "nas"
+        self.work = self.root / "tmp"
+        self.nas.mkdir()
+        self.work.mkdir()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _access(self, name, payload):
+        """假的 NAS 访问器：下载返回副本，upload 记录 (本地名, 远程路径)。"""
+        src = self.nas / name
+        src.write_bytes(payload)
+
+        class _Acc:
+            def __init__(self):
+                self.uploads = []
+
+            def download(self, remote, dst):
+                dst = Path(dst)
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+                return dst
+
+            def upload(self, local, remote):
+                self.uploads.append((Path(local).name, remote))
+                return remote
+
+        return _Acc()
+
+    def _run(self, name, payload, remote_name):
+        acc = self._access(name, payload)
+        local = acc.download(remote_name, self.work / f"00000_{name}")
+        r = M.TagResult(image_path=str(local), tags=["风景"], description="d",
+                        model_id="m", model_display="M",
+                        tagged_at="2026-12-08T23:00:00+08:00")
+        wb = WB.apply_result(r, T.ImageRef(remote=remote_name), access=acc)
+        return acc, local, wb
+
+    def test_raw_uploads_sidecar_not_original(self):
+        """核心回归：远程 RAW 只上传 .xmp，绝不上传 ARW 原文件。"""
+        payload = b"RAW-PAYLOAD" * 50000   # ~550KB，模拟真实 RAW 量级
+        acc, local, wb = self._run("DSC001.ARW", payload,
+                                   f"{self.REMOTE}.ARW")
+        self.assertEqual([u[1] for u in acc.uploads],
+                         [f"{self.REMOTE}.xmp"])
+        self.assertNotIn(f"{self.REMOTE}.ARW", [u[1] for u in acc.uploads])
+        # 上传内容就是本地写好的 sidecar，且字节数远小于原图
+        self.assertEqual(acc.uploads[0][0], "00000_DSC001.xmp")
+        self.assertLess((self.work / "00000_DSC001.xmp").stat().st_size,
+                        len(payload))
+        # 原文件一个字节都没动
+        self.assertEqual((self.nas / "DSC001.ARW").read_bytes(), payload)
+
+    def test_raw_targets_report_remote_path(self):
+        """用户看到的 targets 应该是 NAS 路径，不是本地临时副本路径。"""
+        acc, local, wb = self._run("DSC001.ARW", b"RAW",
+                                   f"{self.REMOTE}.ARW")
+        self.assertEqual(wb.targets, [f"{self.REMOTE}.xmp"])
+        self.assertTrue(wb.uploaded)
+        self.assertEqual(wb.remote, f"{self.REMOTE}.ARW")
+        for t in wb.targets:
+            self.assertNotIn("00000_", t)
+            self.assertNotIn(str(self.work), t)
+
+    def test_jpeg_uploads_image_itself(self):
+        from PIL import Image
+        buf = io.BytesIO()
+        Image.new("RGB", (32, 32), (5, 6, 7)).save(buf, format="JPEG")
+        acc, local, wb = self._run("A.JPG", buf.getvalue(),
+                                   f"{self.REMOTE}.JPG")
+        self.assertEqual([u[1] for u in acc.uploads], [f"{self.REMOTE}.JPG"])
+        self.assertEqual(wb.targets, [f"{self.REMOTE}.JPG"])
+
+    def test_png_uploads_image_itself(self):
+        from PIL import Image
+        buf = io.BytesIO()
+        Image.new("RGB", (16, 16), (1, 2, 3)).save(buf, format="PNG")
+        acc, local, wb = self._run("B.PNG", buf.getvalue(),
+                                   f"{self.REMOTE}.PNG")
+        self.assertEqual([u[1] for u in acc.uploads], [f"{self.REMOTE}.PNG"])
+
+    def test_remote_sidecar_path(self):
+        cases = {
+            "photos/DSC001.ARW": "photos/DSC001.xmp",
+            "a/b/c.NEF": "a/b/c.xmp",
+            "根目录/中文 名.CR2": "根目录/中文 名.xmp",
+            "DSC001.ARW": "DSC001.xmp",
+        }
+        for src, want in cases.items():
+            self.assertEqual(WB.remote_sidecar_of(src), want)
+
+    def test_nef_and_cr2_also_sidecar_only(self):
+        for ext in (".NEF", ".CR2", ".CR3", ".RAF", ".DNG"):
+            acc, _local, wb = self._run(f"DSC001{ext}", b"RAW",
+                                        f"{self.REMOTE}{ext}")
+            self.assertEqual([u[1] for u in acc.uploads],
+                             [f"{self.REMOTE}.xmp"], ext)
+
+    def test_remote_without_access_raises(self):
+        acc = self._access("DSC001.ARW", b"RAW")
+        local = acc.download("x.ARW", self.work / "x.ARW")
+        r = M.TagResult(image_path=str(local), tags=["t"], description="",
+                        model_id="m", model_display="M", tagged_at="2026-12-08T23:00:00+08:00")
+        with self.assertRaises(RuntimeError):
+            WB.apply_result(r, T.ImageRef(remote="x.ARW"), access=None)
+
+    def test_upload_failure_is_reported(self):
+        """上传失败必须抛错，让 tasks 记为 writeback_error，不能静默当成功。"""
+        acc = self._access("DSC001.ARW", b"RAW")
+
+        def boom(local, remote):
+            raise OSError("SMB 写入失败")
+
+        acc.upload = boom
+        local = acc.download("p/DSC001.ARW", self.work / "00000_DSC001.ARW")
+        r = M.TagResult(image_path=str(local), tags=["t"], description="",
+                        model_id="m", model_display="M",
+                        tagged_at="2026-12-08T23:00:00+08:00")
+        with self.assertRaises(OSError):
+            WB.apply_result(r, T.ImageRef(remote="p/DSC001.ARW"), access=acc)
+
+
+class RemoteTaskTest(unittest.TestCase):
+    """远程 RAW 走完整任务流程：NAS 上出现 .xmp，原文件不上传。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.nas = self.root / "nas"
+        self.nas.mkdir()
+        self.cfg = C.Config()
+        self.cfg.output_dir = str(self.root / "out")
+        self.cfg.concurrency = 1
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_remote_raw_writes_sidecar_to_nas(self):
+        (self.nas / "DSC001.ARW").write_bytes(b"RAW-BYTES" * 40)
+        payload = (self.nas / "DSC001.ARW").read_bytes()
+
+        nas_dir = self.nas
+
+        class _Acc:
+            def __init__(self):
+                self.uploads = []
+                self.files = {n: (nas_dir / n).read_bytes()
+                              for n in ("DSC001.ARW",)}
+
+            def download(self, remote, dst):
+                dst = Path(dst)
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                src = nas_dir / Path(remote).name
+                shutil.copy2(src, dst)
+                return dst
+
+            def upload(self, local, remote):
+                self.uploads.append(remote)
+                self.files[remote] = Path(local).read_bytes()
+                return remote
+
+            def close(self):
+                pass
+
+        acc = _Acc()
+        task = T.create_task("example", [T.ImageRef(remote="photos/DSC001.ARW")])
+
+        def factory(model_id, _cfg):
+            c = mock.MagicMock()
+            c.tag_images.side_effect = lambda images, **kw: M.TagResult(
+                image_path=str(images[0]), tags=["山"], description="desc",
+                model_id=model_id, model_display="M",
+                tagged_at="2026-12-08T23:00:00+08:00")
+            return c
+
+        with mock.patch.object(M, "client_for", side_effect=factory):
+            T.run_task(task, cfg=self.cfg, access=acc)
+
+        rec = task.results[0]
+        self.assertEqual(rec["writeback"], "ok")
+        self.assertEqual(acc.uploads, ["photos/DSC001.xmp"])
+        self.assertIn("ai/山", acc.files["photos/DSC001.xmp"].decode())
+        # 原 ARW 没有被上传覆盖
+        self.assertEqual(acc.files["DSC001.ARW"], payload)
 
 
 if __name__ == "__main__":

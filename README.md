@@ -31,7 +31,7 @@
 - **可溯源**：XMP 里记录 `ai:model` / `ai:modelDisplay` / `ai:taggedAt`
 - **模型无关**：任何 OpenAI 兼容 `/chat/completions` 的视觉模型都能接，换个 `endpoint` 就行
 - **NAS 直连**：SMB2/3 与 SMB1 双协议栈自动降级，老旧 NAS 也能用
-- **NAS 写入原子化**：先写临时文件再原子替换，断网不会损坏原图
+- **NAS 写入原子化**：先写临时文件再原子替换，断网不会损坏原图；RAW 只回传 `.xmp`，不覆盖原图
 - **递归扫描**：一条命令扫完整棵目录树，自动跳过 `@eaDir`、`#recycle` 等系统垃圾目录
 - **默认只打标 JPG/JPEG**：`.jpg` `.jpeg` 大小写不敏感，相机源文件默认排除；
   需要时用 `--include-raw` 显式纳入、或用 `--raw-only` 只处理相机源文件（本地与 NAS 一致）

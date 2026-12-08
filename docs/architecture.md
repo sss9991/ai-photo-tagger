@@ -151,10 +151,21 @@ pending ──► running ──► done
 
 远程图：
   storage.download → 打标 → xmp_tag 写本地副本
-  → 回读校验 → storage.upload（原子上传）→ 清理副本
+  → 回读校验 → storage.upload（按载体上传）→ 清理副本
 ```
 
-回写失败**不算任务失败**：打标签本身成功了，只是没写进照片。结果里记 `writeback: "error"` 和原因，照片文件保持原样。
+**「按载体上传」是关键**：远程回写不能无脑上传下载副本，必须按
+`metadata_targets()` 判断改动落在哪里：
+
+| 格式 | 改动位置 | 上传 |
+|---|---|---|
+| JPEG / PNG | 文件内嵌 | 图片文件 → `photos/DSC001.JPG` |
+| RAW / TIFF | 同名 sidecar | 只有 `.xmp` → `photos/DSC001.xmp` |
+
+RAW 若上传副本，会同时造成两个后果：NAS 上没有 `.xmp`，且原图被覆盖
+（mtime / inode / 创建时间变最新）。
+
+回写失败**不算任务失败**：打标签本身成功了，只是没写进照片。结果里记 `writeback: "error"` 和原因，照片文件保持原样。CLI 会在结尾单独汇总这类数量——因为它们的共同特征是「有标签、没 XMP」，最容易被误读成打标失败。
 
 ### xmp_tag.py
 

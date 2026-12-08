@@ -219,6 +219,9 @@ def run_task(task: Task, *, progress_cb: Optional[Callable[[Dict[str, Any]], Non
                     rec["writeback"] = "ok"
                     rec["writeback_targets"] = wb.targets
                     rec["uploaded"] = wb.uploaded
+                    if wb.remote:
+                        # 远程图：结果里记 NAS 路径，别让 user 看到本地临时副本
+                        rec["remote"] = wb.remote
                 except Exception as exc:  # noqa: BLE001
                     rec["writeback"] = "error"
                     rec["writeback_error"] = str(exc)

@@ -141,6 +141,18 @@ dc:subject:
 
 NAS 图片的流程是：下载 → 打标 → 回写本地副本 → 上传 → 清理本地副本。中间产物在 `output/.tmp/<task_id>/`，任务结束即删。
 
+**上传的必须是「被改动的那个载体」，不是「下载的副本」**：
+
+| 源格式 | 改动位置 | 上传对象 | 上传到 NAS 的路径 |
+|---|---|---|---|
+| JPEG | 文件内嵌 APP1 | 图片文件 | `photos/DSC001.JPG` |
+| PNG | 文件内嵌 iTXt | 图片文件 | `photos/DSC001.PNG` |
+| ARW/NEF/CR2… | 同名 sidecar | **只有 `.xmp`** | `photos/DSC001.xmp` |
+
+RAW 这条曾经写错过：上传的是下载副本 `00000_DSC001.ARW`，结果 NAS 上
+**没有 `.xmp`**，而原 ARW 被覆盖（mtime、inode、创建时间全部变成最新）。
+现在按 `metadata_targets()` 的路径逐个判断，sidecar 走 sidecar、内嵌走图片。
+
 ## 用 ExifTool 直接验证
 
 最可靠的验证方式，不看我们自己的代码：

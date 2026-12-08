@@ -540,16 +540,24 @@ def cmd_tag(args):
 
     print(f"完成：共 {task.total} 张，成功 {len(task.results)}，失败 {len(task.failures)}")
     for r in task.results:
+        # 远程结果的 image_path 是本地临时副本（任务结束就删了），展示用 NAS 路径
+        shown = r.get("remote") or r["image_path"]
         wb = r.get("writeback")
         if wb == "ok":
             where = "、".join(r.get("writeback_targets", []))
             if r.get("uploaded"):
-                where += f"（已上传 {r.get('image_path', '')}）"
-            print(f"  ✓ {r['image_path']}  标签={r['tags']}  已回写 {where}")
+                where += "（已上传回 NAS）"
+            print(f"  ✓ {shown}  标签={r['tags']}  已回写 {where}")
         elif wb == "error":
-            print(f"  ✓ {r['image_path']}  标签={r['tags']}  ⚠ 回写失败：{r.get('writeback_error')}")
+            print(f"  ✓ {shown}  标签={r['tags']}  ⚠ 回写失败：{r.get('writeback_error')}")
         else:
-            print(f"  ✓ {r['image_path']}  标签={r['tags']}")
+            print(f"  ✓ {shown}  标签={r['tags']}")
+    wb_failed = [r for r in task.results if r.get("writeback") == "error"]
+    if wb_failed:
+        # 打标成功但没写进照片——这类图**没有**生成/更新 XMP，必须显式提示，
+        # 否则会与「打标失败」混在一起，只看到「成功 N 张」而以为没事。
+        print(f"注意：{len(wb_failed)} 张打标成功但回写失败，这些图片没有生成/更新 XMP。")
+        print("      常见原因：文件被占用、只读、NAS 上传中断。修好后可加 --include-tagged 重跑。")
     if task.failures:
         # 明细走 stdout，与上面的成功列表排在一起，避免与进度行交错；
         # 退出码仍是 1，脚本判断不受影响。
